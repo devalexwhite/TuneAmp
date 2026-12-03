@@ -8,6 +8,7 @@ const vocalsControl = vocalsToggle.closest(".vocals-control");
 const vocalsHint = byId("vocals-hint");
 const themeField = byId("theme-field");
 const lyricTheme = byId("lyric-theme");
+const langInputs = [...document.querySelectorAll('#lyric-language input[type="radio"]')];
 const pills = [...document.querySelectorAll(".pills button")];
 const audio = byId("audio");
 const play = byId("play");
@@ -19,7 +20,19 @@ let status;
 let revision = 0;
 let tuning = false;
 let vocalsEnabled = false;
+let lyricLanguage = "english";
 let reachable = true;
+
+const LANGUAGE_LABELS = {
+    english: "English",
+    chinese: "Chinese",
+    japanese: "Japanese",
+};
+const LANGUAGE_BCP47 = {
+    english: "en",
+    chinese: "zh-Hans",
+    japanese: "ja",
+};
 let wantsAudio = false;
 let streamId = null;
 let playback = "idle";
@@ -43,7 +56,12 @@ function render() {
     byId("gpu-label").textContent = worker?.gpu ? `${worker.gpu} · ${worker.precision}` : "CUDA · BF16";
 
     byId("station-name").textContent = station?.genre ?? "No station tuned";
-    byId("station-mode").hidden = !station?.vocals;
+    const stationMode = byId("station-mode");
+    stationMode.hidden = !station?.vocals;
+    if (station?.vocals) {
+        const langLabel = LANGUAGE_LABELS[station.lyric_language] ?? "English";
+        stationMode.textContent = `Vocals · ${langLabel}`;
+    }
     byId("station-state").dataset.phase = phase;
     byId("state-label").textContent = ({
         idle: "Standby", buffering: "Buffering", live: "On air", failed: "Offline",
@@ -52,6 +70,9 @@ function render() {
     const lyricsBox = byId("lyrics-box");
     const lyricsText = byId("lyrics-text");
     if (station?.vocals && station?.current_lyrics) {
+        const lang = station.lyric_language ?? "english";
+        lyricsText.dataset.lang = lang;
+        lyricsText.lang = LANGUAGE_BCP47[lang] ?? "en";
         if (lyricsText.textContent !== station.current_lyrics) {
             lyricsText.textContent = station.current_lyrics;
             lyricsText.scrollTop = 0;
@@ -59,6 +80,8 @@ function render() {
         lyricsBox.hidden = false;
     } else {
         if (lyricsText.textContent !== "") lyricsText.textContent = "";
+        delete lyricsText.dataset.lang;
+        lyricsText.removeAttribute("lang");
         lyricsBox.hidden = true;
     }
 
@@ -77,6 +100,9 @@ function render() {
     play.disabled = tuning || !station || phase === "failed";
     play.dataset.playing = isPlaying;
     play.setAttribute("aria-label", isPlaying ? "Pause" : "Play");
+    for (const input of langInputs) {
+        input.disabled = tuning;
+    }
     for (const pill of pills) {
         pill.disabled = tuning;
         pill.setAttribute("aria-pressed", pill.textContent === station?.genre);
@@ -184,6 +210,7 @@ async function tune() {
                 genre: prompt,
                 vocals: vocalsEnabled,
                 lyric_theme: theme || null,
+                lyric_language: lyricLanguage,
             }),
             signal: AbortSignal.timeout(5000),
         });
@@ -254,6 +281,11 @@ vocalsToggle.addEventListener("click", () => {
     themeField.hidden = !vocalsEnabled;
     if (vocalsEnabled) lyricTheme.focus();
 });
+for (const input of langInputs) {
+    input.addEventListener("change", () => {
+        if (input.checked) lyricLanguage = input.value;
+    });
+}
 for (const pill of pills) {
     pill.addEventListener("click", () => {
         genre.value = pill.textContent;

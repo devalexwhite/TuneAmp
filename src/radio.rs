@@ -28,11 +28,40 @@ pub enum Phase {
     Failed,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricLanguage {
+    #[default]
+    English,
+    Chinese,
+    Japanese,
+}
+
+impl LyricLanguage {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "english" => Some(Self::English),
+            "chinese" => Some(Self::Chinese),
+            "japanese" => Some(Self::Japanese),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::English => "english",
+            Self::Chinese => "chinese",
+            Self::Japanese => "japanese",
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct StationStatus {
     id: u64,
     genre: String,
     vocals: bool,
+    lyric_language: LyricLanguage,
     #[serde(skip_serializing_if = "Option::is_none")]
     lyric_theme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,6 +97,7 @@ pub struct Station {
     pub audio: broadcast::Sender<Bytes>,
     prompt: String,
     vocals: bool,
+    lyric_language: LyricLanguage,
     lyric_theme: Option<String>,
     segments: mpsc::Sender<Segment>,
     status: Mutex<StationStatus>,
@@ -78,6 +108,7 @@ impl Station {
         id: u64,
         genre: String,
         vocals: bool,
+        lyric_language: LyricLanguage,
         lyric_theme: Option<String>,
         cancelled: CancellationToken,
     ) -> (Arc<Self>, mpsc::Receiver<Segment>) {
@@ -88,6 +119,7 @@ impl Station {
             id,
             genre,
             vocals,
+            lyric_language,
             lyric_theme: lyric_theme.clone(),
             current_lyrics: None,
             phase: Phase::Buffering,
@@ -102,6 +134,7 @@ impl Station {
                 audio,
                 prompt,
                 vocals,
+                lyric_language,
                 lyric_theme,
                 segments,
                 status,
@@ -153,15 +186,27 @@ impl Radio {
         }
     }
 
-    pub fn tune(&self, genre: String, vocals: bool, lyric_theme: Option<String>) -> Status {
+    pub fn tune(
+        &self,
+        genre: String,
+        vocals: bool,
+        lyric_language: LyricLanguage,
+        lyric_theme: Option<String>,
+    ) -> Status {
         let mut tuned = None;
         self.selected.send_modify(|selected| {
             if let Some(station) = selected.take() {
                 station.cancelled.cancel();
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let (station, queue) =
-                Station::new(id, genre, vocals, lyric_theme, self.shutdown.child_token());
+            let (station, queue) = Station::new(
+                id,
+                genre,
+                vocals,
+                lyric_language,
+                lyric_theme,
+                self.shutdown.child_token(),
+            );
             tokio::spawn(audio::broadcast(station.clone(), queue));
             *selected = Some(station.clone());
             tuned = Some(station);
@@ -243,6 +288,7 @@ impl Radio {
                     &station.prompt,
                     station.vocals,
                     station.lyric_theme.as_deref(),
+                    station.lyric_language.as_str(),
                 )
                 .await?;
             if !station.cancelled.is_cancelled() {
@@ -291,6 +337,7 @@ mod tests {
             1,
             "Blade Runner Synthwave".to_owned(),
             true,
+            LyricLanguage::English,
             Some("neon rain".to_owned()),
             CancellationToken::new(),
         );

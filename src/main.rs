@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     inference::WorkerConfig,
-    radio::{Radio, Status},
+    radio::{LyricLanguage, Radio, Status},
 };
 
 const DEFAULT_PORT: u16 = 7842;
@@ -132,6 +132,22 @@ async fn status(State(radio): State<Arc<Radio>>) -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], Json(radio.status()))
 }
 
+#[derive(Default)]
+enum RawLyricLanguage {
+    #[default]
+    Omitted,
+    Value(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for RawLyricLanguage {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde_json::Value::deserialize(deserializer).map(Self::Value)
+    }
+}
+
 #[derive(Deserialize)]
 struct TuneRequest {
     genre: String,
@@ -139,6 +155,8 @@ struct TuneRequest {
     vocals: bool,
     #[serde(default)]
     lyric_theme: Option<String>,
+    #[serde(default)]
+    lyric_language: RawLyricLanguage,
 }
 
 async fn tune(
@@ -175,9 +193,28 @@ async fn tune(
         }
         None => None,
     };
+    let lyric_language = match request.lyric_language {
+        RawLyricLanguage::Omitted => LyricLanguage::English,
+        RawLyricLanguage::Value(serde_json::Value::String(raw)) => LyricLanguage::parse(&raw)
+            .ok_or((
+                StatusCode::BAD_REQUEST,
+                "Lyric language must be english, chinese, or japanese.",
+            ))?,
+        RawLyricLanguage::Value(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Lyric language must be english, chinese, or japanese.",
+            ));
+        }
+    };
     Ok((
         StatusCode::ACCEPTED,
-        Json(radio.tune(genre.to_owned(), request.vocals, lyric_theme)),
+        Json(radio.tune(
+            genre.to_owned(),
+            request.vocals,
+            lyric_language,
+            lyric_theme,
+        )),
     ))
 }
 
@@ -240,13 +277,14 @@ mod tests {
     #[tokio::test]
     async fn retune_ends_previous_stream_and_replaces_station() {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
-        let before = radio.tune("Lo-Fi Rain".to_owned(), false, None);
+        let before = radio.tune("Lo-Fi Rain".to_owned(), false, LyricLanguage::English, None);
         let id = radio.station().unwrap().id;
         let old_stream = stream(State(radio.clone()), Path(id)).await.unwrap();
 
         let after = radio.tune(
             "Dark Ambient".to_owned(),
             true,
+            LyricLanguage::Japanese,
             Some("neon rain".to_owned()),
         );
         let old_bytes = to_bytes(old_stream.into_body(), 1024).await.unwrap();
@@ -260,8 +298,10 @@ mod tests {
         let after = serde_json::to_value(after).unwrap();
         assert_eq!(before["station"]["genre"], "Lo-Fi Rain");
         assert_eq!(before["station"]["vocals"], false);
+        assert_eq!(before["station"]["lyric_language"], "english");
         assert_eq!(after["station"]["genre"], "Dark Ambient");
         assert_eq!(after["station"]["vocals"], true);
+        assert_eq!(after["station"]["lyric_language"], "japanese");
         assert_eq!(after["station"]["lyric_theme"], "neon rain");
         assert_eq!(after["station"]["segments_generated"], 0);
     }
@@ -276,6 +316,7 @@ mod tests {
                     genre,
                     vocals: false,
                     lyric_theme: None,
+                    lyric_language: RawLyricLanguage::Omitted,
                 }),
             )
             .await;
@@ -290,11 +331,13 @@ mod tests {
         let req: TuneRequest = serde_json::from_str(r#"{"genre":"Cyberpunk Noir"}"#).unwrap();
         assert!(!req.vocals);
         assert!(req.lyric_theme.is_none());
+        assert!(matches!(req.lyric_language, RawLyricLanguage::Omitted));
 
         let (code, Json(status)) = tune(State(radio.clone()), Json(req)).await.unwrap();
         assert_eq!(code, StatusCode::ACCEPTED);
         let status = serde_json::to_value(status).unwrap();
         assert_eq!(status["station"]["vocals"], false);
+        assert_eq!(status["station"]["lyric_language"], "english");
 
         for theme in ["a".repeat(161), "neon\nrain".to_owned()] {
             let result = tune(
@@ -303,10 +346,63 @@ mod tests {
                     genre: "Blade Runner Synthwave".to_owned(),
                     vocals: true,
                     lyric_theme: Some(theme),
+                    lyric_language: RawLyricLanguage::Omitted,
                 }),
             )
             .await;
             assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
+        }
+    }
+
+    #[tokio::test]
+    async fn tune_request_supports_lyric_languages_and_rejects_invalid() {
+        let radio = Arc::new(Radio::new(CancellationToken::new()));
+
+        for (payload, expected) in [
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_theme":"neon rain"}"#,
+                "english",
+            ),
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"english"}"#,
+                "english",
+            ),
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"chinese"}"#,
+                "chinese",
+            ),
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"japanese"}"#,
+                "japanese",
+            ),
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"  Chinese "}"#,
+                "chinese",
+            ),
+        ] {
+            let req: TuneRequest = serde_json::from_str(payload).unwrap();
+            let (code, Json(status)) = tune(State(radio.clone()), Json(req)).await.unwrap();
+            assert_eq!(code, StatusCode::ACCEPTED);
+            let status = serde_json::to_value(status).unwrap();
+            assert_eq!(status["station"]["lyric_language"], expected);
+        }
+
+        for invalid_payload in [
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":""}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"   "}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"french"}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"zh"}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":null}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":123}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":["chinese"]}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":true}"#,
+        ] {
+            let req: TuneRequest = serde_json::from_str(invalid_payload).unwrap();
+            let result = tune(State(radio.clone()), Json(req)).await;
+            assert!(
+                matches!(result, Err((StatusCode::BAD_REQUEST, _))),
+                "expected 400 for payload: {invalid_payload}"
+            );
         }
     }
 }
