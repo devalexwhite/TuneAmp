@@ -1,16 +1,22 @@
 mod audio;
+mod auth;
 mod inference;
 mod radio;
 
-use std::{convert::Infallible, net::Ipv4Addr, sync::Arc};
+use std::{
+    convert::Infallible,
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
     http::{StatusCode, header},
-    response::{IntoResponse, Response},
+    middleware,
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -53,31 +59,28 @@ async fn main() -> Result<()> {
         async move { radio.supervise(worker_config).await }
     });
     tracing::info!(address = %listener.local_addr()?, "TuneAmp listening");
-    let result = axum::serve(listener, router(radio))
-        .with_graceful_shutdown({
-            let shutdown = shutdown.clone();
-            async move {
-                shutdown_signal().await;
-                shutdown.cancel();
-            }
-        })
-        .await;
+    let auth = auth::Auth::new(std::env::var("TUNEAMP_PASSWORD").ok().as_deref());
+    let app = router(radio, auth);
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown({
+        let shutdown = shutdown.clone();
+        async move {
+            shutdown_signal().await;
+            shutdown.cancel();
+        }
+    })
+    .await;
     shutdown.cancel();
     supervisor.await?;
     result.context("HTTP server failed")
 }
 
-fn router(radio: Arc<Radio>) -> Router {
+fn router(radio: Arc<Radio>, auth: Arc<auth::Auth>) -> Router {
     Router::new()
-        .route(
-            "/",
-            get(|| async {
-                asset(
-                    "text/html; charset=utf-8",
-                    include_bytes!("../web/index.html"),
-                )
-            }),
-        )
+        .route("/", get(player))
         .route(
             "/style.css",
             get(|| async {
@@ -107,6 +110,18 @@ fn router(radio: Arc<Radio>) -> Router {
         )
         .route("/api/stream/{station_id}", get(stream))
         .with_state(radio)
+        .merge(auth::routes(auth.clone()))
+        .layer(middleware::from_fn_with_state(auth, auth::gate))
+}
+
+async fn player(ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response {
+    let page = include_str!("../web/index.html");
+    if auth::is_public_ip(peer.ip()) {
+        let logout = r#"<form action="/api/auth/logout" method="post"><button class="logout" type="submit">Sign out</button></form>"#;
+        Html(page.replace("<!-- session controls -->", logout)).into_response()
+    } else {
+        Html(page).into_response()
+    }
 }
 
 fn asset(content_type: &'static str, body: &'static [u8]) -> Response {

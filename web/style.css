@@ -32,6 +32,17 @@ button:disabled { cursor: default; }
     justify-content: space-between;
     gap: 18px;
 }
+.masthead-controls { display: flex; align-items: center; gap: 12px; }
+.logout {
+    min-height: 34px;
+    padding: 0 8px;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    font: 11px var(--mono);
+    white-space: nowrap;
+}
+.logout:hover { color: var(--teal); }
 .brand { display: flex; align-items: center; gap: 11px; font-size: 23px; font-weight: 720; letter-spacing: -.07em; }
 .brand-amp { color: var(--teal); }
 .brand-icon {
@@ -116,14 +127,14 @@ h1 span { color: var(--amber); }
 .tuner { border-top-color: #4b453b; }
 .player { border-top-color: #365652; }
 .tuner h2 { margin: 0 0 24px; font-size: 24px; letter-spacing: -.035em; font-weight: 650; }
-.tuner label, .presets p, .panel-label, .volume label {
+.tuner label, .presets p, .panel-label, .volume label, .auth-form label {
     display: block;
     color: var(--muted);
     font: 12px var(--mono);
 }
 .tuner label { margin-bottom: 9px; }
 .tune-row { display: flex; gap: 8px; }
-#genre, #lyric-theme {
+#genre, #lyric-theme, #password {
     width: 100%;
     min-width: 0;
     min-height: 48px;
@@ -337,6 +348,36 @@ h1 span { color: var(--amber); }
 }
 .footer span:last-child { text-align: right; }
 
+.auth-hero {
+    min-height: calc(100vh - 66px);
+    display: grid;
+    align-items: center;
+    background-image:
+        linear-gradient(90deg, #0a1013f5 0%, #0a1013cb 27%, #0a101322 72%, #0a10133d 100%),
+        linear-gradient(0deg, var(--bg) 0%, #0a101300 45%),
+        url("/city.webp");
+    background-position: center, center, center;
+}
+.auth-inner { position: relative; z-index: 1; padding-block: 54px 82px; }
+.auth-form {
+    display: grid;
+    gap: 10px;
+    width: min(100%, 376px);
+    margin-top: 30px;
+    border-top-color: #70503b;
+}
+.auth-form button { justify-content: space-between; min-height: 46px; margin-top: 5px; }
+.auth-error {
+    margin: 0;
+    padding: 8px 10px;
+    border-left: 2px solid #ff947a;
+    background: #ff947a12;
+    color: #ffad9a;
+    font-size: 13px;
+    line-height: 1.45;
+}
+.auth-form:has(.auth-error) #password { border-color: #b8715e; }
+
 @media (max-width: 850px) {
     .shell { width: calc(100% - 44px); }
     .deck { gap: 12px; }
@@ -357,6 +398,16 @@ h1 span { color: var(--amber); }
     .eyebrow { margin-bottom: 11px; font-size: 10px; }
     h1 { font-size: clamp(51px, 12vw, 70px); }
     .hero-copy { max-width: 260px; margin-top: 12px; font-size: 13px; }
+    .auth-hero {
+        min-height: calc(100svh - 56px);
+        align-items: start;
+        background-image:
+            linear-gradient(180deg, #0a1013d6 0%, #0a101350 41%, #0a101322 64%, var(--bg) 100%),
+            url("/city.webp");
+        background-position: center, 62% center;
+    }
+    .auth-inner { padding-top: clamp(56px, 11svh, 96px); }
+    .auth-form { padding: 18px; }
     .deck { grid-template-columns: 1fr; margin-top: -19px; }
     .panel { padding: 15px 15px 16px; }
     .tuner h2 { font-size: 21px; margin-bottom: 14px; }

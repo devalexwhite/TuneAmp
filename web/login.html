@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0a0e11">
+    <title>Sign in · TuneAmp</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+    <header class="masthead">
+        <div class="shell masthead-inner">
+            <div class="brand">
+                <span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                <span>Tune<span class="brand-amp">Amp</span></span>
+            </div>
+        </div>
+    </header>
+
+    <main class="hero auth-hero" aria-labelledby="title">
+        <div class="shell auth-inner">
+            <p class="eyebrow"><span aria-hidden="true"></span> Private radio</p>
+            <h1 id="title">Sign in to<br>TuneAmp<span>.</span></h1>
+            <form class="panel auth-form" action="/api/auth/login" method="post">
+                <label for="password">Station password</label>
+                <input id="password" name="password" type="password" autocomplete="current-password" required>
+                <!-- login error -->
+                <button class="tune-button" type="submit">Sign in <span aria-hidden="true">↗</span></button>
+            </form>
+        </div>
+    </main>
+</body>
+</html>

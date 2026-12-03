@@ -8,6 +8,7 @@ ExecStart=/home/aaw/Projects/TuneAmp/target/release/tuneamp
 Environment=TUNEAMP_PORT=7842
 Environment=TUNEAMP_PYTHON=/home/aaw/Projects/TuneAmp/.venv/bin/python
 Environment=TUNEAMP_WORKER=/home/aaw/Projects/TuneAmp/inference/worker.py
+EnvironmentFile=-%h/.config/tuneamp/auth.env
 Restart=on-failure
 RestartSec=3s
 
