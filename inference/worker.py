@@ -7,6 +7,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 
 
 MODEL = "Runware/acestep-v15-turbo-diffusers"
@@ -71,7 +72,7 @@ _DANGLING_END_RE = re.compile(
     re.IGNORECASE,
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+_KANA_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
 
 
 def _normalize_language(language: str | None) -> str:
@@ -142,10 +143,11 @@ def _has_verse_and_chorus(lyrics: str) -> bool:
 
 
 def _matches_language(lyrics: str, language: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", lyrics)
     if language == "chinese":
-        return len(_CJK_RE.findall(lyrics)) >= 8 and not _KANA_RE.search(lyrics)
+        return len(_CJK_RE.findall(normalized)) >= 8 and not _KANA_RE.search(normalized)
     if language == "japanese":
-        return len(_KANA_RE.findall(lyrics)) >= 4
+        return len(_KANA_RE.findall(normalized)) >= 4
     return True
 
 
