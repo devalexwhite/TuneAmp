@@ -11,7 +11,7 @@ use axum::body::Bytes;
 use serde::Serialize;
 use tokio::{
     sync::{broadcast, mpsc, watch},
-    time::sleep,
+    time::{Instant, sleep},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +23,7 @@ use crate::{
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    Standby,
     Buffering,
     Live,
     Failed,
@@ -75,6 +76,7 @@ struct StationStatus {
 #[derive(Clone, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 enum WorkerStatus {
+    Standby,
     Starting,
     Ready(Model),
     Restarting,
@@ -94,9 +96,9 @@ pub struct Segment {
 pub struct Station {
     pub id: u64,
     pub cancelled: CancellationToken,
-    pub audio: broadcast::Sender<Bytes>,
+    audio: broadcast::Sender<Bytes>,
     prompt: String,
-    vocals: bool,
+    pub vocals: bool,
     lyric_language: LyricLanguage,
     lyric_theme: Option<String>,
     segments: mpsc::Sender<Segment>,
@@ -122,7 +124,7 @@ impl Station {
             lyric_language,
             lyric_theme: lyric_theme.clone(),
             current_lyrics: None,
-            phase: Phase::Buffering,
+            phase: Phase::Standby,
             segments_generated: 0,
             transitions: 0,
             latest_segment: None,
@@ -145,6 +147,10 @@ impl Station {
 
     pub fn set_phase(&self, phase: Phase) {
         self.status.lock().unwrap().phase = phase;
+    }
+
+    pub fn send_audio(&self, bytes: Bytes) {
+        let _ = self.audio.send(bytes);
     }
 
     pub fn set_current_lyrics(&self, lyrics: Option<String>) {
@@ -170,18 +176,72 @@ impl Station {
 }
 
 pub struct Radio {
-    selected: watch::Sender<Option<Arc<Station>>>,
+    selected: watch::Sender<Selection>,
     next_id: AtomicU64,
     worker: Mutex<WorkerStatus>,
     shutdown: CancellationToken,
 }
 
+struct Selection {
+    station: Option<Arc<Station>>,
+    listeners: usize,
+    idle_since: Instant,
+}
+
+#[derive(Debug)]
+pub enum ListenError {
+    StationNotFound,
+    StationUnavailable,
+}
+
+pub struct Listener {
+    pub station: Arc<Station>,
+    pub audio: broadcast::Receiver<Bytes>,
+    radio: Arc<Radio>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.radio.selected.send_if_modified(|selected| {
+            let Some(station) = &selected.station else {
+                return false;
+            };
+            if !Arc::ptr_eq(station, &self.station) {
+                return false;
+            }
+            selected.listeners -= 1;
+            if selected.listeners != 0 {
+                return false;
+            }
+            selected.idle_since = Instant::now();
+            // Start the next playback at the opening, keeping the station ID
+            // so anyone with the current page can resume it.
+            if !self.station.cancelled.is_cancelled() {
+                self.station.cancelled.cancel();
+                let status = self.station.status.lock().unwrap();
+                selected.station = Some(self.radio.new_station(
+                    self.station.id,
+                    status.genre.clone(),
+                    self.station.vocals,
+                    self.station.lyric_language,
+                    self.station.lyric_theme.clone(),
+                ));
+            }
+            true
+        });
+    }
+}
+
 impl Radio {
     pub fn new(shutdown: CancellationToken) -> Self {
         Self {
-            selected: watch::Sender::new(None),
+            selected: watch::Sender::new(Selection {
+                station: None,
+                listeners: 0,
+                idle_since: Instant::now(),
+            }),
             next_id: AtomicU64::new(1),
-            worker: Mutex::new(WorkerStatus::Starting),
+            worker: Mutex::new(WorkerStatus::Standby),
             shutdown,
         }
     }
@@ -195,27 +255,73 @@ impl Radio {
     ) -> Status {
         let mut tuned = None;
         self.selected.send_modify(|selected| {
-            if let Some(station) = selected.take() {
+            if let Some(station) = selected.station.take() {
                 station.cancelled.cancel();
             }
+            if selected.listeners != 0 {
+                selected.listeners = 0;
+                selected.idle_since = Instant::now();
+            }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let (station, queue) = Station::new(
-                id,
-                genre,
-                vocals,
-                lyric_language,
-                lyric_theme,
-                self.shutdown.child_token(),
-            );
-            tokio::spawn(audio::broadcast(station.clone(), queue));
-            *selected = Some(station.clone());
+            let station = self.new_station(id, genre, vocals, lyric_language, lyric_theme);
+            selected.station = Some(station.clone());
             tuned = Some(station);
         });
         self.status_for(tuned.as_deref())
     }
 
+    fn new_station(
+        &self,
+        id: u64,
+        genre: String,
+        vocals: bool,
+        lyric_language: LyricLanguage,
+        lyric_theme: Option<String>,
+    ) -> Arc<Station> {
+        let (station, queue) = Station::new(
+            id,
+            genre,
+            vocals,
+            lyric_language,
+            lyric_theme,
+            self.shutdown.child_token(),
+        );
+        tokio::spawn(audio::broadcast(station.clone(), queue));
+        station
+    }
+
+    pub fn listen(self: &Arc<Self>, id: u64) -> Result<Listener, ListenError> {
+        let mut listener = Err(ListenError::StationNotFound);
+        self.selected.send_if_modified(|selected| {
+            let Some(station) = &selected.station else {
+                return false;
+            };
+            if station.id != id {
+                return false;
+            }
+            if station.cancelled.is_cancelled() {
+                listener = Err(ListenError::StationUnavailable);
+                return false;
+            }
+            // Subscribe before signalling demand. The first listener can
+            // receive every encoded byte even before Hyper polls the body.
+            listener = Ok(Listener {
+                station: station.clone(),
+                audio: station.audio.subscribe(),
+                radio: self.clone(),
+            });
+            selected.listeners += 1;
+            if selected.listeners == 1 {
+                station.set_phase(Phase::Buffering);
+                return true;
+            }
+            false
+        });
+        listener
+    }
+
     pub fn station(&self) -> Option<Arc<Station>> {
-        self.selected.borrow().clone()
+        self.selected.borrow().station.clone()
     }
 
     pub fn status(&self) -> Status {
@@ -229,45 +335,82 @@ impl Radio {
         }
     }
 
-    pub async fn supervise(&self, config: WorkerConfig) {
+    pub async fn supervise(&self, config: WorkerConfig, idle_grace: Duration) {
         let mut selected = self.selected.subscribe();
         loop {
-            let launch = tokio::select! {
+            tokio::select! {
+                biased;
                 _ = self.shutdown.cancelled() => return,
-                result = Worker::start(&config) => result,
-            };
-            match launch {
-                Ok((mut worker, model)) => {
-                    tracing::info!(model = %model.model, gpu = %model.gpu, precision = %model.precision, "model ready");
-                    *self.worker.lock().unwrap() = WorkerStatus::Ready(model);
-                    let result = tokio::select! {
-                        _ = self.shutdown.cancelled() => {
-                            worker.stop().await;
-                            return;
-                        }
-                        result = Self::generate(&mut worker, &mut selected) => result,
+                _ = selected.wait_for(|state| state.listeners != 0) => {}
+            }
+            *self.worker.lock().unwrap() = WorkerStatus::Starting;
+            let interruption = match Worker::start(&config) {
+                Ok(mut worker) => {
+                    let idle = Self::wait_for_idle(selected.clone(), idle_grace);
+                    let interruption = tokio::select! {
+                        biased;
+                        _ = self.shutdown.cancelled() => None,
+                        _ = idle => None,
+                        result = self.run(&mut worker, &mut selected) => Some(result),
                     };
                     worker.stop().await;
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "inference worker interrupted");
+                    if interruption.is_none() {
+                        tracing::info!("inference worker stopped");
                     }
+                    interruption
                 }
-                Err(error) => tracing::warn!(%error, "inference worker failed to start"),
+                Err(error) => Some(Err(error)),
+            };
+            if let Some(Err(error)) = interruption {
+                tracing::warn!(%error, "inference worker interrupted");
+                *self.worker.lock().unwrap() = WorkerStatus::Restarting;
+                tokio::select! {
+                    _ = self.shutdown.cancelled() => return,
+                    _ = sleep(Duration::from_secs(3)) => {}
+                }
             }
-            *self.worker.lock().unwrap() = WorkerStatus::Restarting;
-            tokio::select! {
-                _ = self.shutdown.cancelled() => return,
-                _ = sleep(Duration::from_secs(3)) => {}
+            *self.worker.lock().unwrap() = WorkerStatus::Standby;
+        }
+    }
+
+    async fn wait_for_idle(mut selected: watch::Receiver<Selection>, grace: Duration) {
+        loop {
+            let remaining = {
+                let selection = selected.borrow_and_update();
+                (selection.listeners == 0)
+                    .then(|| grace.saturating_sub(selection.idle_since.elapsed()))
+            };
+            if let Some(remaining) = remaining {
+                if remaining.is_zero() {
+                    return;
+                }
+                tokio::select! {
+                    _ = selected.changed() => {}
+                    _ = sleep(remaining) => {}
+                }
+            } else {
+                let _ = selected.changed().await;
             }
         }
     }
 
-    async fn generate(
+    async fn run(
+        &self,
         worker: &mut Worker,
-        selected: &mut watch::Receiver<Option<Arc<Station>>>,
+        selected: &mut watch::Receiver<Selection>,
     ) -> Result<()> {
+        let model = worker.ready().await?;
+        tracing::info!(model = %model.model, gpu = %model.gpu, precision = %model.precision, "model ready");
+        *self.worker.lock().unwrap() = WorkerStatus::Ready(model);
+
         loop {
-            let station = selected.borrow_and_update().clone();
+            let station = {
+                let selection = selected.borrow_and_update();
+                selection
+                    .station
+                    .clone()
+                    .filter(|_| selection.listeners != 0)
+            };
             let Some(station) = station.filter(|station| !station.cancelled.is_cancelled()) else {
                 selected.changed().await.context("tuner closed")?;
                 continue;
@@ -281,6 +424,9 @@ impl Radio {
                 selected.changed().await.context("tuner closed")?;
                 continue;
             };
+            if station.cancelled.is_cancelled() {
+                continue;
+            }
             // A retune can discard this result, but let the request finish to preserve
             // the worker's framing and keep the loaded model available for the new station.
             let (mut pcm, benchmark, lyrics) = worker
@@ -292,7 +438,7 @@ impl Radio {
                 )
                 .await?;
             if !station.cancelled.is_cancelled() {
-                if let Err(error) = audio::trim_quiet_edges(&mut pcm) {
+                if let Err(error) = audio::prepare_clip(&mut pcm, station.vocals) {
                     tracing::warn!(station = station.id, %error, "skipped quiet audio");
                     continue;
                 }
@@ -330,6 +476,220 @@ fn station_prompt(genre: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inference::{FRAME_BYTES, SAMPLE_RATE};
+    use std::{process::Stdio, time::SystemTime};
+    use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+    const TEST_WORKER: &str = r#"
+import json, os, struct, sys
+from pathlib import Path
+
+with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
+    print(f"start {os.getpid()}", file=events)
+    print(json.dumps(dict(type="ready", model="Fixture", gpu="Fixture", precision="f32")), flush=True)
+    for line in sys.stdin:
+        print("generate", file=events)
+        seconds = json.loads(line)["seconds"]
+        pcm = struct.pack("<ff", 0.25, 0.25) * (48000 * seconds)
+        print(json.dumps(dict(type="segment", bytes=len(pcm), seconds=seconds,
+                              generation_seconds=0, peak_allocated_mib=0, peak_reserved_mib=0)), flush=True)
+        sys.stdout.buffer.write(pcm)
+        sys.stdout.buffer.flush()
+"#;
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        timeout(Duration::from_secs(8), async {
+            while !condition() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("condition did not become true");
+    }
+
+    #[tokio::test]
+    async fn worker_follows_stream_demand_and_reuses_the_grace_period() {
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("tuneamp-test-{}-{timestamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("worker.py");
+        let events_path = script.with_extension("events");
+        std::fs::write(&script, TEST_WORKER).unwrap();
+        let events = || std::fs::read_to_string(&events_path).unwrap_or_default();
+        let worker_pids = || {
+            events()
+                .lines()
+                .filter_map(|line| line.strip_prefix("start ").map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let worker_is_stopped = |pid: &str| !std::path::Path::new("/proc").join(pid).exists();
+
+        let shutdown = CancellationToken::new();
+        let radio = Arc::new(Radio::new(shutdown.clone()));
+        let grace = Duration::from_millis(500);
+        let supervisor = tokio::spawn({
+            let radio = radio.clone();
+            async move {
+                radio
+                    .supervise(
+                        WorkerConfig {
+                            python: "python3".into(),
+                            script,
+                        },
+                        grace,
+                    )
+                    .await;
+            }
+        });
+        sleep(Duration::from_millis(100)).await;
+        assert!(events().is_empty(), "worker spawned on boot");
+
+        radio.tune("First".to_owned(), false, LyricLanguage::English, None);
+        let id = radio.station().unwrap().id;
+        crate::stream_headers(axum::extract::State(radio.clone()), axum::extract::Path(id))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        assert!(events().is_empty(), "worker spawned without a listener");
+
+        let mut first = radio.listen(id).unwrap();
+        let second = radio.listen(id).unwrap();
+        timeout(Duration::from_secs(8), first.audio.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let first_worker = worker_pids().pop().unwrap();
+        drop(first);
+        sleep(grace).await;
+        assert!(
+            !worker_is_stopped(&first_worker),
+            "worker stopped with a listener"
+        );
+        drop(second);
+        sleep(Duration::from_millis(100)).await;
+        let idle_events = events();
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(events(), idle_events, "worker generated music during idle");
+
+        radio.tune("Retuned".to_owned(), false, LyricLanguage::English, None);
+        let new_id = radio.station().unwrap().id;
+        let mut reconnected = radio.listen(new_id).unwrap();
+        timeout(Duration::from_secs(8), reconnected.audio.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        sleep(grace).await;
+        assert_eq!(worker_pids(), std::slice::from_ref(&first_worker));
+        drop(reconnected);
+
+        wait_until(|| matches!(*radio.worker.lock().unwrap(), WorkerStatus::Standby)).await;
+        assert!(worker_is_stopped(&first_worker));
+        let mut reloaded = radio.listen(new_id).unwrap();
+        timeout(Duration::from_secs(8), reloaded.audio.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let pids = worker_pids();
+        assert_eq!(pids.len(), 2);
+        assert_ne!(pids[0], pids[1]);
+
+        shutdown.cancel();
+        supervisor.await.unwrap();
+        drop(reloaded);
+        assert!(worker_is_stopped(&pids[1]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn vocal_clip(leading_silence: usize, opening_hz: f32, tail_hz: f32) -> Segment {
+        let mut pcm = Vec::new();
+        for frame in 0..SAMPLE_RATE * 26 / 10 {
+            let t = frame as f32 / SAMPLE_RATE as f32;
+            let sample = if frame < leading_silence {
+                0.0
+            } else if frame < leading_silence + SAMPLE_RATE * 35 / 100 {
+                0.005 * (std::f32::consts::TAU * opening_hz * t).sin()
+            } else {
+                0.25 * (std::f32::consts::TAU * tail_hz * t).sin()
+            };
+            pcm.extend_from_slice(&sample.to_le_bytes());
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        Segment { pcm, lyrics: None }
+    }
+
+    fn tone_level(pcm: &[u8], start_centiseconds: usize, frequency: f32) -> f32 {
+        let window = SAMPLE_RATE / 10;
+        let (samples, _) = pcm.as_chunks::<4>();
+        let start = SAMPLE_RATE * start_centiseconds / 100;
+        let mut sine = 0.0;
+        let mut cosine = 0.0;
+        for (index, sample) in samples[start..start + window].iter().enumerate() {
+            let phase = std::f32::consts::TAU * frequency * index as f32 / SAMPLE_RATE as f32;
+            let sample = f32::from_le_bytes(*sample);
+            sine += phase.sin() * sample;
+            cosine += phase.cos() * sample;
+        }
+        2.0 * sine.hypot(cosine) / window as f32
+    }
+
+    #[tokio::test]
+    async fn delayed_stream_body_keeps_both_vocal_openings_through_mp3() {
+        let shutdown = CancellationToken::new();
+        let radio = Arc::new(Radio::new(shutdown.clone()));
+        radio.tune("Vocals".to_owned(), true, LyricLanguage::English, None);
+        let station = radio.station().unwrap();
+        let mut listener = radio.listen(station.id).unwrap();
+        let first = vocal_clip(0, 1_000.0, 250.0);
+        let second = vocal_clip(SAMPLE_RATE * 15 / 100, 1_500.0, 350.0);
+        assert_eq!(first.pcm.len(), SAMPLE_RATE * 26 / 10 * FRAME_BYTES);
+        station.segments.send(first).await.unwrap();
+        station.segments.send(second).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+
+        let mut mp3 = Vec::new();
+        timeout(Duration::from_secs(8), async {
+            while mp3.len() < 47_000 {
+                mp3.extend_from_slice(&listener.audio.recv().await.unwrap());
+            }
+        })
+        .await
+        .expect("encoder did not produce both clips");
+        shutdown.cancel();
+
+        let mut decoder = Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "mp3",
+                "-i",
+                "pipe:0",
+                "-ac",
+                "1",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = decoder.stdin.take().unwrap();
+        let (_, decoded) = tokio::try_join!(
+            async move { input.write_all(&mp3).await },
+            decoder.wait_with_output(),
+        )
+        .unwrap();
+        assert!(decoded.status.success());
+        assert!(tone_level(&decoded.stdout, 18, 1_000.0) > 0.003);
+        assert!(tone_level(&decoded.stdout, 278, 1_500.0) > 0.003);
+        assert!(tone_level(&decoded.stdout, 278, 250.0) < 0.001);
+    }
 
     #[test]
     fn displayed_lyrics_track_playing_segment_not_queued_generations() {

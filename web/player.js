@@ -35,6 +35,7 @@ const LANGUAGE_BCP47 = {
 };
 let wantsAudio = false;
 let streamId = null;
+let streamAttempt = 0;
 let playback = "idle";
 let audioContext;
 let analyser;
@@ -50,8 +51,9 @@ function render() {
 
     byId("engine-light").dataset.ready = reachable && worker?.phase === "ready";
     byId("engine-label").textContent = !reachable ? "Server unavailable" : ({
+        standby: "Engine on standby", starting: "Warming up engine…",
         ready: "GPU ready", restarting: "Restarting engine",
-    }[worker?.phase] ?? "Starting engine");
+    }[worker?.phase] ?? "Engine on standby");
     byId("model-label").textContent = worker?.model ?? "ACE-Step 1.5 Turbo";
     byId("gpu-label").textContent = worker?.gpu ? `${worker.gpu} · ${worker.precision}` : "CUDA · BF16";
 
@@ -64,7 +66,7 @@ function render() {
     }
     byId("station-state").dataset.phase = phase;
     byId("state-label").textContent = ({
-        idle: "Standby", buffering: "Buffering", live: "On air", failed: "Offline",
+        idle: "Standby", standby: "Standby", buffering: "Buffering", live: "On air", failed: "Offline",
     })[phase];
 
     const lyricsBox = byId("lyrics-box");
@@ -89,11 +91,12 @@ function render() {
     if (station) {
         if (phase === "failed") label = "Retune to restart the station";
         else if (!reachable) label = "Trying to reconnect";
-        else if (worker?.phase === "restarting" && phase === "buffering") label = "Restarting generation";
-        else if (phase === "buffering") label = station.segments_generated ? "Building the audio buffer" : "Generating music";
         else if (playback === "playing") label = "Listening live";
+        else if (!wantsAudio && playback === "paused") label = "Paused";
+        else if (wantsAudio && worker?.phase === "restarting") label = "Restarting generation";
+        else if (wantsAudio && worker?.phase !== "ready") label = "Warming up engine…";
+        else if (wantsAudio && phase !== "live") label = "Tuning…";
         else if (wantsAudio) label = "Connecting to stream";
-        else if (playback === "paused") label = "Paused";
         else label = "Press Play to listen";
     }
     byId("playback-label").textContent = label;
@@ -138,6 +141,7 @@ function disconnect(next = "idle") {
     playback = next;
     if (streamId !== null) {
         streamId = null;
+        streamAttempt++;
         audio.pause();
         audio.removeAttribute("src");
         audio.load();
@@ -153,13 +157,13 @@ function synchronize() {
         disconnect();
     }
     if (station?.phase === "failed") wantsAudio = false;
-    if (!tuning && wantsAudio && streamId === null && station?.phase === "live") {
-        const id = station.id;
-        streamId = id;
+    if (!tuning && wantsAudio && streamId === null && station) {
+        const attempt = ++streamAttempt;
+        streamId = station.id;
         playback = "connecting";
-        audio.src = `/api/stream/${id}`;
+        audio.src = `/api/stream/${station.id}`;
         audio.play().catch(() => {
-            if (streamId !== id) return;
+            if (streamAttempt !== attempt) return;
             wantsAudio = false;
             disconnect();
             render();
