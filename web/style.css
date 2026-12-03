@@ -316,8 +316,11 @@ h1 span { color: var(--amber); }
 }
 .lyrics-text {
     margin: 0;
-    max-height: 150px;
+    padding-right: 6px;
+    max-height: 168px;
     overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: #355754 transparent;
     color: #cdd8d3;
     font: 12px/1.55 var(--mono);
     white-space: pre-wrap;

@@ -57,6 +57,11 @@ pub struct Status {
     station: Option<StationStatus>,
 }
 
+pub struct Segment {
+    pub pcm: Vec<u8>,
+    pub lyrics: Option<String>,
+}
+
 pub struct Station {
     pub id: u64,
     pub cancelled: CancellationToken,
@@ -64,7 +69,7 @@ pub struct Station {
     prompt: String,
     vocals: bool,
     lyric_theme: Option<String>,
-    segments: mpsc::Sender<Vec<u8>>,
+    segments: mpsc::Sender<Segment>,
     status: Mutex<StationStatus>,
 }
 
@@ -75,7 +80,7 @@ impl Station {
         vocals: bool,
         lyric_theme: Option<String>,
         cancelled: CancellationToken,
-    ) -> (Arc<Self>, mpsc::Receiver<Vec<u8>>) {
+    ) -> (Arc<Self>, mpsc::Receiver<Segment>) {
         let (segments, queue) = mpsc::channel(2);
         let (audio, _) = broadcast::channel(256);
         let prompt = station_prompt(&genre).to_owned();
@@ -109,16 +114,17 @@ impl Station {
         self.status.lock().unwrap().phase = phase;
     }
 
+    pub fn set_current_lyrics(&self, lyrics: Option<String>) {
+        self.status.lock().unwrap().current_lyrics = lyrics;
+    }
+
     pub fn note_transition(&self) {
         self.status.lock().unwrap().transitions += 1;
     }
 
-    fn note_segment(&self, benchmark: Benchmark, lyrics: Option<String>) {
+    fn note_segment(&self, benchmark: Benchmark) {
         let mut status = self.status.lock().unwrap();
         status.segments_generated += 1;
-        if lyrics.is_some() {
-            status.current_lyrics = lyrics;
-        }
         tracing::info!(
             station = self.id,
             segment = status.segments_generated,
@@ -244,8 +250,8 @@ impl Radio {
                     tracing::warn!(station = station.id, %error, "skipped quiet audio");
                     continue;
                 }
-                station.note_segment(benchmark, lyrics);
-                permit.send(pcm);
+                station.note_segment(benchmark);
+                permit.send(Segment { pcm, lyrics });
             }
         }
     }
@@ -272,5 +278,65 @@ fn station_prompt(genre: &str) -> &str {
             "Industrial techno, steady warehouse kick, metallic percussion, clipped bass sequence, dark repetitive groove"
         }
         _ => genre,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displayed_lyrics_track_playing_segment_not_queued_generations() {
+        let (station, mut queue) = Station::new(
+            1,
+            "Blade Runner Synthwave".to_owned(),
+            true,
+            Some("neon rain".to_owned()),
+            CancellationToken::new(),
+        );
+        let benchmark = Benchmark {
+            seconds: 48,
+            generation_seconds: 2.5,
+            peak_allocated_mib: 4400,
+            peak_reserved_mib: 5200,
+            lyric_generation_seconds: Some(4.0),
+        };
+
+        // Generating and queuing two segments ahead must not publish future lyrics yet.
+        station.note_segment(benchmark.clone());
+        station
+            .segments
+            .try_send(Segment {
+                pcm: vec![0; 16],
+                lyrics: Some("[verse]\nSegment one".to_owned()),
+            })
+            .unwrap();
+        station.note_segment(benchmark);
+        station
+            .segments
+            .try_send(Segment {
+                pcm: vec![0; 16],
+                lyrics: Some("[verse]\nSegment two".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(station.status.lock().unwrap().current_lyrics, None);
+
+        // Starting playback of segment 1 publishes segment 1's lyrics even while segment 2 is queued.
+        let first = queue.try_recv().unwrap();
+        station.set_current_lyrics(first.lyrics);
+        station.set_phase(Phase::Live);
+        assert_eq!(
+            station.status.lock().unwrap().current_lyrics.as_deref(),
+            Some("[verse]\nSegment one")
+        );
+
+        // Transitioning to segment 2 publishes segment 2's lyrics.
+        let second = queue.try_recv().unwrap();
+        station.set_current_lyrics(second.lyrics);
+        station.note_transition();
+        assert_eq!(
+            station.status.lock().unwrap().current_lyrics.as_deref(),
+            Some("[verse]\nSegment two")
+        );
     }
 }

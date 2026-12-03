@@ -52,9 +52,13 @@ function render() {
     const lyricsBox = byId("lyrics-box");
     const lyricsText = byId("lyrics-text");
     if (station?.vocals && station?.current_lyrics) {
-        lyricsText.textContent = station.current_lyrics;
+        if (lyricsText.textContent !== station.current_lyrics) {
+            lyricsText.textContent = station.current_lyrics;
+            lyricsText.scrollTop = 0;
+        }
         lyricsBox.hidden = false;
     } else {
+        if (lyricsText.textContent !== "") lyricsText.textContent = "";
         lyricsBox.hidden = true;
     }
 

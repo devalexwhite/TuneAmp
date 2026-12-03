@@ -1,15 +1,19 @@
 """Persistent CUDA music generator. JSON lines describe each raw PCM payload."""
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import json
 import os
 import re
 import sys
+import threading
 import time
 
 
 MODEL = "Runware/acestep-v15-turbo-diffusers"
 REVISION = "be23effe449c5957947f3020fd63bee23c64abe4"
 LYRIC_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+LYRIC_MAX_NEW_TOKENS = 96
+LYRIC_TIMEOUT_SECONDS = 12.0
 SAMPLE_RATE = 48_000
 MIB = 1024**2
 
@@ -17,9 +21,13 @@ _SECTION_RE = re.compile(
     r"^\s*\[?\s*(verse|chorus|bridge|outro|intro|pre-chorus)(?:\s*\d+)?\s*\]?\s*:?\s*$",
     re.IGNORECASE,
 )
+_DANGLING_END_RE = re.compile(
+    r"\b(the|a|an|in|on|at|to|of|for|with|and|but|or|my|your|our|from|into|through)\.?$",
+    re.IGNORECASE,
+)
 
 
-def _clean_lyrics(raw: str) -> str:
+def _clean_lyrics(raw: str, truncated: bool = False) -> str:
     """Normalize generated lyrics into clean lowercase [verse]/[chorus] sections."""
     sections = []
     current_tag = None
@@ -45,10 +53,10 @@ def _clean_lyrics(raw: str) -> str:
         current_lines.append(line)
 
     if current_tag and current_lines:
-        # Drop a trailing single-line fragment if we already have at least 2 sections
-        if len(sections) >= 2 and len(current_lines) < 2:
-            pass
-        else:
+        # Drop an incomplete trailing line if generation hit max_new_tokens or ends on a dangling word
+        if truncated or _DANGLING_END_RE.search(current_lines[-1]):
+            current_lines = current_lines[:-1]
+        if current_lines and not (len(sections) >= 2 and len(current_lines) < 2):
             sections.append((current_tag, current_lines))
 
     # Keep at most 2-3 concise sections so they fit cleanly in a 48s track
@@ -78,68 +86,116 @@ def _fallback_lyrics(prompt: str, theme: str | None) -> str:
 
 
 class LyricGenerator:
-    """Lazy-loaded CPU-only lyric generator (0 MiB GPU VRAM)."""
+    """Non-blocking, background-loaded CPU-only lyric generator (0 MiB GPU VRAM)."""
 
-    def __init__(self):
+    def __init__(self, timeout_seconds: float = LYRIC_TIMEOUT_SECONDS):
         self._tokenizer = None
         self._model = None
+        self._timeout = timeout_seconds
+        self._lock = threading.Lock()
+        self._loading = False
+        self._ready = threading.Event()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lyrics")
+        self._in_flight = None
 
-    def _ensure_loaded(self, torch):
-        if self._model is not None:
-            return
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+    def _load_background(self, torch):
+        try:
+            from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        self._tokenizer = AutoTokenizer.from_pretrained(LYRIC_MODEL, token=False)
-        self._model = AutoModelForCausalLM.from_pretrained(
-            LYRIC_MODEL,
-            dtype=torch.float32,
-            token=False,
-        )
-        self._model.eval()
+            tokenizer = AutoTokenizer.from_pretrained(LYRIC_MODEL, token=False)
+            model = AutoModelForCausalLM.from_pretrained(
+                LYRIC_MODEL,
+                dtype=torch.float32,
+                token=False,
+            )
+            model.eval()
+            self._tokenizer = tokenizer
+            self._model = model
+            self._ready.set()
+            print("CPU lyric model ready", file=sys.stderr, flush=True)
+        except Exception as exc:
+            print(f"CPU lyric model load failed: {exc}", file=sys.stderr, flush=True)
+        finally:
+            with self._lock:
+                self._loading = False
+
+    def _trigger_load(self, torch):
+        with self._lock:
+            if self._ready.is_set() or self._loading:
+                return
+            self._loading = True
+        threading.Thread(
+            target=self._load_background,
+            args=(torch,),
+            name="lyrics-loader",
+            daemon=True,
+        ).start()
+
+    def _generate_sync(self, torch, prompt: str, theme: str | None) -> str:
+        prev_threads = torch.get_num_threads()
+        torch.set_num_threads(8)
+        try:
+            user_prompt = f"Genre/style: {prompt}"
+            if theme:
+                user_prompt += f"\nLyric theme: {theme}"
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Write concise, evocative song lyrics for a 48-second vocal track. "
+                        "Use ONLY [verse] and [chorus] tags in lowercase brackets. "
+                        "Write 4 short singable lines for [verse] and 4 short singable lines for [chorus]. "
+                        "Output ONLY the lyrics with no title or commentary."
+                    ),
+                },
+                {"role": "user", "content": user_prompt},
+            ]
+            text = self._tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+            inputs = self._tokenizer(text, return_tensors="pt")
+            with torch.inference_mode():
+                out = self._model.generate(
+                    **inputs,
+                    max_new_tokens=LYRIC_MAX_NEW_TOKENS,
+                    do_sample=True,
+                    temperature=0.85,
+                    top_p=0.9,
+                )
+            generated_tokens = out[0][inputs["input_ids"].shape[1] :]
+            truncated = len(generated_tokens) >= LYRIC_MAX_NEW_TOKENS
+            raw = self._tokenizer.decode(
+                generated_tokens,
+                skip_special_tokens=True,
+            ).strip()
+        finally:
+            torch.set_num_threads(prev_threads)
+        cleaned = _clean_lyrics(raw, truncated=truncated)
+        if not cleaned or len(cleaned.splitlines()) < 4:
+            return _fallback_lyrics(prompt, theme)
+        return cleaned
 
     def generate(self, torch, prompt: str, theme: str | None) -> tuple[str, float]:
         start = time.monotonic()
+        if not self._ready.is_set():
+            self._trigger_load(torch)
+            return _fallback_lyrics(prompt, theme), round(time.monotonic() - start, 3)
+
+        if self._in_flight is not None and not self._in_flight.done():
+            print("Lyric generator busy, using fallback", file=sys.stderr, flush=True)
+            return _fallback_lyrics(prompt, theme), round(time.monotonic() - start, 3)
+
+        future = self._executor.submit(self._generate_sync, torch, prompt, theme)
+        self._in_flight = future
         try:
-            self._ensure_loaded(torch)
-            prev_threads = torch.get_num_threads()
-            torch.set_num_threads(8)
-            try:
-                user_prompt = f"Genre/style: {prompt}"
-                if theme:
-                    user_prompt += f"\nLyric theme: {theme}"
-                messages = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Write concise, evocative song lyrics for a 48-second vocal track. "
-                            "Use ONLY [verse] and [chorus] tags in lowercase brackets. "
-                            "Write 4 short singable lines for [verse] and 4 short singable lines for [chorus]. "
-                            "Output ONLY the lyrics with no title or commentary."
-                        ),
-                    },
-                    {"role": "user", "content": user_prompt},
-                ]
-                text = self._tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True
-                )
-                inputs = self._tokenizer(text, return_tensors="pt")
-                with torch.inference_mode():
-                    out = self._model.generate(
-                        **inputs,
-                        max_new_tokens=96,
-                        do_sample=True,
-                        temperature=0.85,
-                        top_p=0.9,
-                    )
-                raw = self._tokenizer.decode(
-                    out[0][inputs["input_ids"].shape[1] :],
-                    skip_special_tokens=True,
-                ).strip()
-            finally:
-                torch.set_num_threads(prev_threads)
-            cleaned = _clean_lyrics(raw)
-            if not cleaned or len(cleaned.splitlines()) < 4:
-                cleaned = _fallback_lyrics(prompt, theme)
+            cleaned = future.result(timeout=self._timeout)
+        except FutureTimeout:
+            print(
+                f"Lyric generation exceeded {self._timeout:.1f}s, using fallback",
+                file=sys.stderr,
+                flush=True,
+            )
+            cleaned = _fallback_lyrics(prompt, theme)
         except Exception as exc:
             print(f"Lyric generation fallback: {exc}", file=sys.stderr, flush=True)
             cleaned = _fallback_lyrics(prompt, theme)
