@@ -1,0 +1,23 @@
+[project]
+name = "tuneamp-inference"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "accelerate==1.16.0",
+    "diffusers==0.43.0",
+    "huggingface-hub==2.5.0",
+    "torch==2.10.0+cu128",
+    "transformers==5.25.1",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }

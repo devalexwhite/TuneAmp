@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0a0e11">
+    <title>TuneAmp — Local AI Radio</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/style.css">
+    <script src="/player.js" defer></script>
+</head>
+<body>
+    <header class="masthead">
+        <div class="shell masthead-inner">
+            <div class="brand">
+                <span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                <span>Tune<span class="brand-amp">Amp</span></span>
+            </div>
+            <div class="engine"><span class="light" id="engine-light"></span><span id="engine-label">Starting engine</span></div>
+        </div>
+    </header>
+
+    <main>
+        <section class="hero" aria-labelledby="title">
+            <div class="shell hero-inner">
+                <p class="eyebrow"><span aria-hidden="true"></span> Local AI radio</p>
+                <h1 id="title">Find your<br>frequency<span>.</span></h1>
+                <p class="hero-copy">Pick a genre or set a mood. TuneAmp generates your station live.</p>
+            </div>
+        </section>
+
+        <div class="shell deck">
+            <section class="panel tuner" aria-labelledby="tuner-title">
+                <h2 id="tuner-title">Tune a station</h2>
+                <form id="tune-form">
+                    <label for="genre">Genre or mood</label>
+                    <div class="tune-row">
+                        <input id="genre" name="genre" type="text" required maxlength="160" autocomplete="off" placeholder="e.g. slow synths in the rain">
+                        <button class="tune-button" type="submit">Tune <span aria-hidden="true">↗</span></button>
+                    </div>
+                </form>
+                <div class="presets">
+                    <p id="preset-label">Quick tune</p>
+                    <div class="pills" role="group" aria-labelledby="preset-label">
+                        <button type="button">Blade Runner Synthwave</button>
+                        <button type="button">Cyberpunk Noir</button>
+                        <button type="button">Lo-Fi Rain</button>
+                        <button type="button">Dark Ambient</button>
+                        <button type="button">Midnight Jazz Noir</button>
+                        <button type="button">Industrial Techno</button>
+                    </div>
+                </div>
+                <p id="tune-error" class="error" role="alert" hidden></p>
+            </section>
+
+            <section class="panel player" aria-labelledby="station-name">
+                <div class="player-top">
+                    <span class="panel-label">Current station</span>
+                    <span class="state" id="station-state" role="status"><span class="light" aria-hidden="true"></span><span id="state-label">Standby</span></span>
+                </div>
+                <h2 id="station-name">No station tuned</h2>
+                <div class="spectrum" aria-hidden="true">
+                    <canvas id="spectrum"></canvas>
+                    <div class="scale"><span>LOW</span><span>MID</span><span>HIGH</span></div>
+                </div>
+                <div class="transport">
+                    <button class="play-button" id="play" type="button" aria-label="Play" disabled><span aria-hidden="true"></span></button>
+                    <div class="transport-status">
+                        <p id="playback-label" role="status">Waiting for a station</p>
+                        <p class="format">48 kHz <span aria-hidden="true">•</span> Stereo</p>
+                    </div>
+                    <div class="volume">
+                        <label for="level">Volume</label>
+                        <input type="range" id="level" min="0" max="100" value="75">
+                    </div>
+                </div>
+                <audio id="audio" preload="none"></audio>
+            </section>
+
+            <footer class="footer">
+                <span id="model-label">ACE-Step 1.5 Turbo</span>
+                <span id="gpu-label">CUDA · BF16</span>
+            </footer>
+        </div>
+    </main>
+</body>
+</html>
