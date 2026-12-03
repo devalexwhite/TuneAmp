@@ -11,7 +11,7 @@ use tokio::{
 pub const SAMPLE_RATE: usize = 48_000;
 pub const FRAME_BYTES: usize = 2 * size_of::<f32>();
 pub const SEGMENT_SECONDS: usize = 24;
-const SEGMENT_BYTES: usize = SAMPLE_RATE * FRAME_BYTES * SEGMENT_SECONDS;
+pub const VOCAL_SEGMENT_SECONDS: usize = 48;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Model {
@@ -26,6 +26,8 @@ pub struct Benchmark {
     pub generation_seconds: f64,
     pub peak_allocated_mib: usize,
     pub peak_reserved_mib: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lyric_generation_seconds: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +36,8 @@ enum Reply {
     Ready(Model),
     Segment {
         bytes: usize,
+        #[serde(default)]
+        lyrics: Option<String>,
         #[serde(flatten)]
         benchmark: Benchmark,
     },
@@ -46,6 +50,9 @@ enum Reply {
 struct Request<'a> {
     prompt: &'a str,
     seconds: usize,
+    vocals: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lyric_theme: Option<&'a str>,
 }
 
 pub struct WorkerConfig {
@@ -97,23 +104,40 @@ impl Worker {
         serde_json::from_str(&line).context("invalid worker response")
     }
 
-    pub async fn generate(&mut self, prompt: &str) -> Result<(Vec<u8>, Benchmark)> {
+    pub async fn generate(
+        &mut self,
+        prompt: &str,
+        vocals: bool,
+        lyric_theme: Option<&str>,
+    ) -> Result<(Vec<u8>, Benchmark, Option<String>)> {
+        let seconds = if vocals {
+            VOCAL_SEGMENT_SECONDS
+        } else {
+            SEGMENT_SECONDS
+        };
+        let expected_bytes = SAMPLE_RATE * FRAME_BYTES * seconds;
         let mut request = serde_json::to_vec(&Request {
             prompt,
-            seconds: SEGMENT_SECONDS,
+            seconds,
+            vocals,
+            lyric_theme,
         })?;
         request.push(b'\n');
-        timeout(Duration::from_secs(120), async {
+        timeout(Duration::from_secs(180), async {
             self.input.write_all(&request).await?;
             match self.reply().await? {
-                Reply::Segment { bytes, benchmark } => {
+                Reply::Segment {
+                    bytes,
+                    lyrics,
+                    benchmark,
+                } => {
                     ensure!(
-                        bytes == SEGMENT_BYTES && benchmark.seconds == SEGMENT_SECONDS,
+                        bytes == expected_bytes && benchmark.seconds == seconds,
                         "worker returned unexpected audio size"
                     );
                     let mut pcm = vec![0; bytes];
                     self.output.read_exact(&mut pcm).await?;
-                    Ok((pcm, benchmark))
+                    Ok((pcm, benchmark, lyrics))
                 }
                 Reply::Error { message } => bail!("worker inference failed: {message}"),
                 Reply::Ready(_) => bail!("worker sent duplicate initialization response"),

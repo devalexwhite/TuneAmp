@@ -24,6 +24,7 @@ use crate::{
 
 const DEFAULT_PORT: u16 = 7842;
 const MAX_GENRE_CHARS: usize = 160;
+const MAX_THEME_CHARS: usize = 160;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -119,6 +120,10 @@ async fn status(State(radio): State<Arc<Radio>>) -> impl IntoResponse {
 #[derive(Deserialize)]
 struct TuneRequest {
     genre: String,
+    #[serde(default)]
+    vocals: bool,
+    #[serde(default)]
+    lyric_theme: Option<String>,
 }
 
 async fn tune(
@@ -135,7 +140,30 @@ async fn tune(
             "Enter a genre or mood up to 160 characters.",
         ));
     }
-    Ok((StatusCode::ACCEPTED, Json(radio.tune(genre.to_owned()))))
+    let lyric_theme = match request.lyric_theme {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_THEME_CHARS
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Enter a lyric theme up to 160 characters.",
+                ));
+            } else if request.vocals {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(radio.tune(genre.to_owned(), request.vocals, lyric_theme)),
+    ))
 }
 
 async fn stream(
@@ -157,7 +185,8 @@ async fn stream(
                 _ = station.cancelled.cancelled() => break,
                 data = audio.recv() => match data {
                     Ok(bytes) => yield Ok::<_, Infallible>(bytes),
-                    Err(_) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
             }
         }
@@ -196,11 +225,15 @@ mod tests {
     #[tokio::test]
     async fn retune_ends_previous_stream_and_replaces_station() {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
-        let before = radio.tune("Lo-Fi Rain".to_owned());
+        let before = radio.tune("Lo-Fi Rain".to_owned(), false, None);
         let id = radio.station().unwrap().id;
         let old_stream = stream(State(radio.clone()), Path(id)).await.unwrap();
 
-        let after = radio.tune("Dark Ambient".to_owned());
+        let after = radio.tune(
+            "Dark Ambient".to_owned(),
+            true,
+            Some("neon rain".to_owned()),
+        );
         let old_bytes = to_bytes(old_stream.into_body(), 1024).await.unwrap();
 
         assert!(old_bytes.is_empty());
@@ -211,7 +244,10 @@ mod tests {
         let before = serde_json::to_value(before).unwrap();
         let after = serde_json::to_value(after).unwrap();
         assert_eq!(before["station"]["genre"], "Lo-Fi Rain");
+        assert_eq!(before["station"]["vocals"], false);
         assert_eq!(after["station"]["genre"], "Dark Ambient");
+        assert_eq!(after["station"]["vocals"], true);
+        assert_eq!(after["station"]["lyric_theme"], "neon rain");
         assert_eq!(after["station"]["segments_generated"], 0);
     }
 
@@ -219,9 +255,43 @@ mod tests {
     async fn invalid_genre_leaves_station_unchanged() {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
         for genre in ["   ".to_owned(), "a".repeat(161), "rain\nbeats".to_owned()] {
-            let result = tune(State(radio.clone()), Json(TuneRequest { genre })).await;
+            let result = tune(
+                State(radio.clone()),
+                Json(TuneRequest {
+                    genre,
+                    vocals: false,
+                    lyric_theme: None,
+                }),
+            )
+            .await;
             assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
         }
         assert!(radio.station().is_none());
+    }
+
+    #[tokio::test]
+    async fn tune_request_defaults_to_instrumental_and_validates_theme() {
+        let radio = Arc::new(Radio::new(CancellationToken::new()));
+        let req: TuneRequest = serde_json::from_str(r#"{"genre":"Cyberpunk Noir"}"#).unwrap();
+        assert!(!req.vocals);
+        assert!(req.lyric_theme.is_none());
+
+        let (code, Json(status)) = tune(State(radio.clone()), Json(req)).await.unwrap();
+        assert_eq!(code, StatusCode::ACCEPTED);
+        let status = serde_json::to_value(status).unwrap();
+        assert_eq!(status["station"]["vocals"], false);
+
+        for theme in ["a".repeat(161), "neon\nrain".to_owned()] {
+            let result = tune(
+                State(radio.clone()),
+                Json(TuneRequest {
+                    genre: "Blade Runner Synthwave".to_owned(),
+                    vocals: true,
+                    lyric_theme: Some(theme),
+                }),
+            )
+            .await;
+            assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
+        }
     }
 }

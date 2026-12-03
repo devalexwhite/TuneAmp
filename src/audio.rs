@@ -11,7 +11,7 @@ use tokio::{
 
 use crate::{
     inference::{FRAME_BYTES, SAMPLE_RATE},
-    radio::{Phase, Station},
+    radio::{Phase, Segment, Station},
 };
 
 const FADE_FRAMES: usize = SAMPLE_RATE * 2;
@@ -52,7 +52,7 @@ fn is_audible(window: &[u8; METER_BYTES]) -> bool {
     power > QUIET_POWER * samples.len() as f32
 }
 
-pub async fn broadcast(station: Arc<Station>, mut queue: mpsc::Receiver<Vec<u8>>) {
+pub async fn broadcast(station: Arc<Station>, mut queue: mpsc::Receiver<Segment>) {
     let result = tokio::select! {
         biased;
         _ = station.cancelled.cancelled() => return,
@@ -65,7 +65,7 @@ pub async fn broadcast(station: Arc<Station>, mut queue: mpsc::Receiver<Vec<u8>>
     }
 }
 
-async fn encode(station: &Station, queue: &mut mpsc::Receiver<Vec<u8>>) -> Result<()> {
+async fn encode(station: &Station, queue: &mut mpsc::Receiver<Segment>) -> Result<()> {
     // Prime two segments before putting the first segment on air.
     let first = queue.recv().await.context("station queue closed")?;
     let second = queue.recv().await.context("station queue closed")?;
@@ -126,35 +126,41 @@ async fn encode(station: &Station, queue: &mut mpsc::Receiver<Vec<u8>>) -> Resul
 
 async fn mix(
     station: &Station,
-    queue: &mut mpsc::Receiver<Vec<u8>>,
+    queue: &mut mpsc::Receiver<Segment>,
     input: ChildStdin,
-    mut current: Vec<u8>,
-    mut next: Vec<u8>,
+    mut current: Segment,
+    mut next: Segment,
 ) -> Result<()> {
     let mut writer = PacedInput {
         input,
         deadline: Instant::now(),
     };
-    let fade_in = &mut current[..CHUNK_BYTES * 3];
+    let fade_in = &mut current.pcm[..CHUNK_BYTES * 3];
     let silence = vec![0; fade_in.len()];
     crossfade(&silence, fade_in);
+    station.set_current_lyrics(current.lyrics.clone());
     station.set_phase(Phase::Live);
-    writer.send(&current[..current.len() - FADE_BYTES]).await?;
+    writer
+        .send(&current.pcm[..current.pcm.len() - FADE_BYTES])
+        .await?;
 
     loop {
-        let tail = &current[current.len() - FADE_BYTES..];
-        crossfade(tail, &mut next[..FADE_BYTES]);
+        let tail = &current.pcm[current.pcm.len() - FADE_BYTES..];
+        crossfade(tail, &mut next.pcm[..FADE_BYTES]);
+        station.set_current_lyrics(next.lyrics.clone());
         station.note_transition();
-        writer.send(&next[..next.len() - FADE_BYTES]).await?;
+        writer
+            .send(&next.pcm[..next.pcm.len() - FADE_BYTES])
+            .await?;
         current = next;
         next = match queue.try_recv() {
-            Ok(pcm) => pcm,
+            Ok(segment) => segment,
             Err(mpsc::error::TryRecvError::Empty) => {
                 station.set_phase(Phase::Buffering);
                 tracing::warn!(station = station.id, "broadcast waiting for audio");
-                let pcm = queue.recv().await.context("station queue closed")?;
+                let segment = queue.recv().await.context("station queue closed")?;
                 station.set_phase(Phase::Live);
-                pcm
+                segment
             }
             Err(mpsc::error::TryRecvError::Disconnected) => bail!("station queue closed"),
         };
