@@ -11,6 +11,22 @@ fi
 cd "$project"
 uv sync --locked
 cargo build --locked --release
+
+auth_dir="$HOME/.config/tuneamp"
+auth_env="$auth_dir/auth.env"
+if [[ ! -e $auth_env && ! -L $auth_env ]]; then
+    (
+        install -d -m 700 -- "$auth_dir"
+        auth_tmp=$(mktemp -- "$auth_dir/.auth.env.XXXXXX")
+        trap 'rm -f -- "$auth_tmp"' EXIT
+        password=$(od -An -N18 -tx1 /dev/urandom | tr -d '[:space:]')
+        printf 'TUNEAMP_PASSWORD=%s\n' "$password" > "$auth_tmp"
+        chmod 600 -- "$auth_tmp"
+        # Publish only the complete file and preserve one created by another run.
+        ln -T -- "$auth_tmp" "$auth_env" || [[ -f $auth_env ]]
+    )
+fi
+
 loginctl enable-linger "$(id -un)"
 
 unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tuneamp.service"

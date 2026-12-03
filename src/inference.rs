@@ -71,6 +71,7 @@ impl Worker {
         let mut child = Command::new(&config.python)
             .arg("-u")
             .arg(&config.script)
+            .env_remove("TUNEAMP_PASSWORD")
             .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
             .env("HF_HUB_DISABLE_PROGRESS_BARS", "1")
             .env("TOKENIZERS_PARALLELISM", "false")
