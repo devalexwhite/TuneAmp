@@ -1,0 +1,258 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const form = byId("tune-form");
+const genre = byId("genre");
+const pills = [...document.querySelectorAll(".pills button")];
+const audio = byId("audio");
+const play = byId("play");
+const level = byId("level");
+const canvas = byId("spectrum");
+const graph = canvas.getContext("2d");
+
+let status;
+let revision = 0;
+let tuning = false;
+let reachable = true;
+let wantsAudio = false;
+let streamId = null;
+let playback = "idle";
+let audioContext;
+let analyser;
+let gain;
+let spectrum;
+let animation = 0;
+
+function render() {
+    const station = status?.station;
+    const worker = status?.worker;
+    const phase = station?.phase ?? "idle";
+    const isPlaying = wantsAudio && !!station;
+
+    byId("engine-light").dataset.ready = reachable && worker?.phase === "ready";
+    byId("engine-label").textContent = !reachable ? "Server unavailable" : ({
+        ready: "GPU ready", restarting: "Restarting engine",
+    }[worker?.phase] ?? "Starting engine");
+    byId("model-label").textContent = worker?.model ?? "ACE-Step 1.5 Turbo";
+    byId("gpu-label").textContent = worker?.gpu ? `${worker.gpu} · ${worker.precision}` : "CUDA · BF16";
+
+    byId("station-name").textContent = station?.genre ?? "No station tuned";
+    byId("station-state").dataset.phase = phase;
+    byId("state-label").textContent = ({
+        idle: "Standby", buffering: "Buffering", live: "On air", failed: "Offline",
+    })[phase];
+
+    let label = "Waiting for a station";
+    if (station) {
+        if (phase === "failed") label = "Retune to restart the station";
+        else if (!reachable) label = "Trying to reconnect";
+        else if (worker?.phase === "restarting" && phase === "buffering") label = "Restarting generation";
+        else if (phase === "buffering") label = station.segments_generated ? "Building the audio buffer" : "Generating music";
+        else if (playback === "playing") label = "Listening live";
+        else if (wantsAudio) label = "Connecting to stream";
+        else if (playback === "paused") label = "Paused";
+        else label = "Press Play to listen";
+    }
+    byId("playback-label").textContent = label;
+    play.disabled = tuning || !station || phase === "failed";
+    play.dataset.playing = isPlaying;
+    play.setAttribute("aria-label", isPlaying ? "Pause" : "Play");
+    for (const pill of pills) {
+        pill.disabled = tuning;
+        pill.setAttribute("aria-pressed", pill.textContent === station?.genre);
+    }
+    form.querySelector('button[type="submit"]').disabled = tuning;
+}
+
+function setupAudio() {
+    const AudioContext = window.AudioContext ?? window.webkitAudioContext;
+    if (!AudioContext) return;
+    if (!audioContext) {
+        audioContext = new AudioContext();
+        analyser = audioContext.createAnalyser();
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.78;
+        spectrum = new Uint8Array(analyser.frequencyBinCount);
+        gain = audioContext.createGain();
+        audioContext.createMediaElementSource(audio).connect(analyser);
+        analyser.connect(gain).connect(audioContext.destination);
+        setVolume();
+    }
+    // A browser may require this to happen during the input event.
+    audioContext.resume().catch(() => {});
+}
+
+function setVolume() {
+    const volume = Number(level.value) / 100;
+    if (gain) gain.gain.setTargetAtTime(volume, audioContext.currentTime, 0.03);
+    else audio.volume = volume;
+}
+
+function disconnect(next = "idle") {
+    playback = next;
+    if (streamId !== null) {
+        streamId = null;
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+    }
+    cancelAnimationFrame(animation);
+    animation = 0;
+    drawSpectrum();
+}
+
+function synchronize() {
+    const station = status?.station;
+    if (streamId !== null && (streamId !== station?.id || station.phase === "failed")) {
+        disconnect();
+    }
+    if (station?.phase === "failed") wantsAudio = false;
+    if (!tuning && wantsAudio && streamId === null && station?.phase === "live") {
+        const id = station.id;
+        streamId = id;
+        playback = "connecting";
+        audio.src = `/api/stream/${id}`;
+        audio.play().catch(() => {
+            if (streamId !== id) return;
+            wantsAudio = false;
+            disconnect();
+            render();
+        });
+    }
+    render();
+}
+
+async function poll() {
+    const checkedRevision = revision;
+    try {
+        const response = await fetch("/api/status", { signal: AbortSignal.timeout(4000) });
+        if (!response.ok) throw new Error("Status unavailable");
+        const updated = await response.json();
+        if (checkedRevision === revision && !tuning) {
+            reachable = true;
+            status = updated;
+            synchronize();
+        }
+    } catch {
+        if (checkedRevision === revision && !tuning) {
+            reachable = false;
+            render();
+        }
+    } finally {
+        setTimeout(poll, 1000);
+    }
+}
+
+async function tune() {
+    const prompt = genre.value.trim();
+    if (!prompt || tuning) return;
+    setupAudio();
+    wantsAudio = true;
+    tuning = true;
+    revision++;
+    disconnect();
+    const error = byId("tune-error");
+    error.hidden = true;
+    render();
+
+    try {
+        const response = await fetch("/api/station", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ genre: prompt }),
+            signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) {
+            throw new Error(response.status === 400 ? await response.text() : "Unable to tune. Try again.");
+        }
+        status = await response.json();
+        reachable = true;
+    } catch (failure) {
+        wantsAudio = false;
+        error.textContent = failure.name === "TimeoutError" || failure instanceof TypeError
+            ? "Unable to reach TuneAmp. Try again."
+            : failure.message;
+        error.hidden = false;
+    } finally {
+        tuning = false;
+        synchronize();
+    }
+}
+
+function drawSpectrum() {
+    if (!graph) return;
+    const { width, height } = canvas.getBoundingClientRect();
+    const ratio = window.devicePixelRatio || 1;
+    const pixelWidth = Math.round(width * ratio);
+    const pixelHeight = Math.round(height * ratio);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+    }
+    graph.setTransform(ratio, 0, 0, ratio, 0, 0);
+    graph.clearRect(0, 0, width, height);
+    const live = playback === "playing" && analyser;
+    if (live) analyser.getByteFrequencyData(spectrum);
+    const bars = Math.max(16, Math.floor(width / 8));
+    const step = width / bars;
+    const colors = graph.createLinearGradient(0, height, 0, 0);
+    colors.addColorStop(0, "#468b81");
+    colors.addColorStop(0.58, "#8bd6c3");
+    colors.addColorStop(1, "#ffb775");
+    graph.fillStyle = live ? colors : "#355754";
+    for (let index = 0; index < bars; index++) {
+        const start = Math.floor(1.2 * 480 ** (index / bars));
+        const end = Math.max(start + 1, Math.floor(1.2 * 480 ** ((index + 1) / bars)));
+        let peak = 0;
+        for (let bin = start; live && bin < end; bin++) {
+            peak = Math.max(peak, spectrum[bin]);
+        }
+        const top = live ? Math.max(2, peak / 255 * (height - 6)) : 2;
+        graph.fillRect(index * step, height - top, Math.max(1, step - 3), top);
+    }
+}
+
+function animate() {
+    drawSpectrum();
+    animation = playback === "playing" ? requestAnimationFrame(animate) : 0;
+}
+
+form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    tune();
+});
+for (const pill of pills) {
+    pill.addEventListener("click", () => {
+        genre.value = pill.textContent;
+        tune();
+    });
+}
+play.addEventListener("click", () => {
+    wantsAudio = !wantsAudio;
+    if (wantsAudio) setupAudio();
+    else disconnect("paused");
+    synchronize();
+});
+level.addEventListener("input", setVolume);
+audio.addEventListener("playing", () => {
+    if (streamId === null) return;
+    playback = "playing";
+    if (!animation) animate();
+    render();
+});
+audio.addEventListener("waiting", () => {
+    if (streamId === null) return;
+    playback = "connecting";
+    render();
+});
+for (const event of ["ended", "error"]) {
+    audio.addEventListener(event, () => {
+        if (streamId === null) return;
+        wantsAudio = false;
+        disconnect();
+        render();
+    });
+}
+new ResizeObserver(drawSpectrum).observe(canvas);
+setVolume();
+poll();

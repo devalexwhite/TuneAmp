@@ -1,0 +1,227 @@
+mod audio;
+mod inference;
+mod radio;
+
+use std::{convert::Infallible, net::Ipv4Addr, sync::Arc};
+
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use tokio::{net::TcpListener, signal};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    inference::WorkerConfig,
+    radio::{Radio, Status},
+};
+
+const DEFAULT_PORT: u16 = 7842;
+const MAX_GENRE_CHARS: usize = 160;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt::init();
+    let port = std::env::var("TUNEAMP_PORT")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse().context("TUNEAMP_PORT must be a valid port"))
+        .transpose()?
+        .unwrap_or(DEFAULT_PORT);
+    let worker_config = WorkerConfig {
+        python: std::env::var_os("TUNEAMP_PYTHON")
+            .unwrap_or_else(|| ".venv/bin/python".into())
+            .into(),
+        script: std::env::var_os("TUNEAMP_WORKER")
+            .unwrap_or_else(|| "inference/worker.py".into())
+            .into(),
+    };
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        .await
+        .with_context(|| format!("unable to bind to 0.0.0.0:{port}"))?;
+    let shutdown = CancellationToken::new();
+    let radio = Arc::new(Radio::new(shutdown.clone()));
+    let supervisor = tokio::spawn({
+        let radio = radio.clone();
+        async move { radio.supervise(worker_config).await }
+    });
+    tracing::info!(address = %listener.local_addr()?, "TuneAmp listening");
+    let result = axum::serve(listener, router(radio))
+        .with_graceful_shutdown({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown_signal().await;
+                shutdown.cancel();
+            }
+        })
+        .await;
+    shutdown.cancel();
+    supervisor.await?;
+    result.context("HTTP server failed")
+}
+
+fn router(radio: Arc<Radio>) -> Router {
+    Router::new()
+        .route(
+            "/",
+            get(|| async {
+                asset(
+                    "text/html; charset=utf-8",
+                    include_bytes!("../web/index.html"),
+                )
+            }),
+        )
+        .route(
+            "/style.css",
+            get(|| async {
+                asset(
+                    "text/css; charset=utf-8",
+                    include_bytes!("../web/style.css"),
+                )
+            }),
+        )
+        .route(
+            "/player.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../web/player.js"),
+                )
+            }),
+        )
+        .route(
+            "/city.webp",
+            get(|| async { asset("image/webp", include_bytes!("../web/city.webp")) }),
+        )
+        .route("/api/status", get(status))
+        .route(
+            "/api/station",
+            post(tune).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/stream/{station_id}", get(stream))
+        .with_state(radio)
+}
+
+fn asset(content_type: &'static str, body: &'static [u8]) -> Response {
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+async fn status(State(radio): State<Arc<Radio>>) -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], Json(radio.status()))
+}
+
+#[derive(Deserialize)]
+struct TuneRequest {
+    genre: String,
+}
+
+async fn tune(
+    State(radio): State<Arc<Radio>>,
+    Json(request): Json<TuneRequest>,
+) -> Result<(StatusCode, Json<Status>), (StatusCode, &'static str)> {
+    let genre = request.genre.trim();
+    if genre.is_empty()
+        || genre.chars().count() > MAX_GENRE_CHARS
+        || genre.chars().any(char::is_control)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enter a genre or mood up to 160 characters.",
+        ));
+    }
+    Ok((StatusCode::ACCEPTED, Json(radio.tune(genre.to_owned()))))
+}
+
+async fn stream(
+    State(radio): State<Arc<Radio>>,
+    Path(station_id): Path<u64>,
+) -> Result<Response, StatusCode> {
+    let station = radio
+        .station()
+        .filter(|station| station.id == station_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if station.cancelled.is_cancelled() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut audio = station.audio.subscribe();
+    let body = async_stream::stream! {
+        loop {
+            tokio::select! {
+                biased;
+                _ = station.cancelled.cancelled() => break,
+                data = audio.recv() => match data {
+                    Ok(bytes) => yield Ok::<_, Infallible>(bytes),
+                    Err(_) => break,
+                },
+            }
+        }
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "audio/mpeg"),
+            (header::CACHE_CONTROL, "no-store, no-transform"),
+            (header::ACCEPT_RANGES, "none"),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn retune_ends_previous_stream_and_replaces_station() {
+        let radio = Arc::new(Radio::new(CancellationToken::new()));
+        let before = radio.tune("Lo-Fi Rain".to_owned());
+        let id = radio.station().unwrap().id;
+        let old_stream = stream(State(radio.clone()), Path(id)).await.unwrap();
+
+        let after = radio.tune("Dark Ambient".to_owned());
+        let old_bytes = to_bytes(old_stream.into_body(), 1024).await.unwrap();
+
+        assert!(old_bytes.is_empty());
+        assert_eq!(
+            stream(State(radio), Path(id)).await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        let before = serde_json::to_value(before).unwrap();
+        let after = serde_json::to_value(after).unwrap();
+        assert_eq!(before["station"]["genre"], "Lo-Fi Rain");
+        assert_eq!(after["station"]["genre"], "Dark Ambient");
+        assert_eq!(after["station"]["segments_generated"], 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_genre_leaves_station_unchanged() {
+        let radio = Arc::new(Radio::new(CancellationToken::new()));
+        for genre in ["   ".to_owned(), "a".repeat(161), "rain\nbeats".to_owned()] {
+            let result = tune(State(radio.clone()), Json(TuneRequest { genre })).await;
+            assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
+        }
+        assert!(radio.station().is_none());
+    }
+}
