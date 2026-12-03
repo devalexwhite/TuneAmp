@@ -49,6 +49,14 @@
                         <span class="toggle-hint" id="vocals-hint">Instrumental</span>
                     </div>
                     <div class="theme-field" id="theme-field" hidden>
+                        <div class="language-field">
+                            <span class="field-label" id="lyric-language-label">Language</span>
+                            <div class="lang-group" id="lyric-language" role="radiogroup" aria-labelledby="lyric-language-label">
+                                <button type="button" role="radio" aria-checked="true" data-lang="english">English</button>
+                                <button type="button" role="radio" aria-checked="false" data-lang="chinese">Chinese</button>
+                                <button type="button" role="radio" aria-checked="false" data-lang="japanese">Japanese</button>
+                            </div>
+                        </div>
                         <label for="lyric-theme">Lyric theme</label>
                         <input id="lyric-theme" name="lyric_theme" type="text" maxlength="160" autocomplete="off" placeholder="Theme (optional, e.g. neon rain, late-night drive, lost androids)...">
                     </div>

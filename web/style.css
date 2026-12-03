@@ -200,6 +200,40 @@ h1 span { color: var(--amber); }
 .vocals-control[data-vocals="true"] .toggle-hint { color: var(--teal); }
 .theme-field { margin-top: 12px; }
 .theme-field[hidden] { display: none; }
+.language-field { margin-bottom: 12px; }
+.field-label {
+    display: block;
+    margin-bottom: 8px;
+    color: var(--muted);
+    font: 12px var(--mono);
+}
+.lang-group {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+}
+.lang-group button {
+    min-height: 36px;
+    padding: 6px 10px;
+    background: #0b1012;
+    border: 1px solid #374646;
+    border-radius: 6px;
+    color: #c3cecb;
+    font: 12px var(--mono);
+    text-align: center;
+    white-space: nowrap;
+    transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.lang-group button:hover {
+    color: var(--teal);
+    border-color: #578e84;
+    background: #132522;
+}
+.lang-group button[aria-checked="true"] {
+    color: var(--amber);
+    border-color: #9a704b;
+    background: #2a211a;
+}
 #lyric-theme { min-height: 42px; font-size: 14px; }
 #lyric-theme::placeholder { font-size: 13px; }
 .tune-button {
@@ -333,9 +367,16 @@ h1 span { color: var(--amber); }
     scrollbar-width: thin;
     scrollbar-color: #355754 transparent;
     color: #cdd8d3;
-    font: 12px/1.55 var(--mono);
+    font: 12px/1.6 var(--mono);
     white-space: pre-wrap;
     word-break: break-word;
+}
+.lyrics-text[data-lang="chinese"],
+.lyrics-text[data-lang="japanese"] {
+    font-family: system-ui, "Noto Sans CJK SC", "Noto Sans CJK JP", "PingFang SC", "Hiragino Sans", sans-serif;
+    font-size: 13px;
+    line-height: 1.75;
+    letter-spacing: .02em;
 }
 .footer {
     grid-column: 1 / -1;
@@ -411,7 +452,8 @@ h1 span { color: var(--amber); }
     .deck { grid-template-columns: 1fr; margin-top: -19px; }
     .panel { padding: 15px 15px 16px; }
     .tuner h2 { font-size: 21px; margin-bottom: 14px; }
-    .tuner label, .presets p { margin-bottom: 7px; font-size: 11px; }
+    .tuner label, .presets p, .field-label { margin-bottom: 7px; font-size: 11px; }
+    .lang-group button { min-height: 34px; padding: 5px 6px; font-size: 11px; }
     .presets { margin-top: 15px; }
     .pills { gap: 6px; }
     .pills button { min-height: 32px; padding-inline: 8px; font-size: 11px; }

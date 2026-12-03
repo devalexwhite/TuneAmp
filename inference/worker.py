@@ -12,22 +12,76 @@ import time
 MODEL = "Runware/acestep-v15-turbo-diffusers"
 REVISION = "be23effe449c5957947f3020fd63bee23c64abe4"
 LYRIC_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
-LYRIC_MAX_NEW_TOKENS = 96
+LYRIC_MAX_NEW_TOKENS = 112
 LYRIC_TIMEOUT_SECONDS = 12.0
 SAMPLE_RATE = 48_000
 MIB = 1024**2
 
+_LANGUAGE_CONFIG = {
+    "english": {
+        "vocal_language": "en",
+        "prompt_cue": "sung in English",
+        "system_instruction": (
+            "Write concise, evocative song lyrics in English for a 48-second vocal track. "
+            "Use ONLY [verse] and [chorus] tags in lowercase brackets. "
+            "Write 4 short singable lines for [verse] and 4 short singable lines for [chorus]. "
+            "Output ONLY the lyrics with no title or commentary."
+        ),
+    },
+    "chinese": {
+        "vocal_language": "zh",
+        "prompt_cue": "sung in Mandarin Chinese",
+        "system_instruction": (
+            "Write concise, evocative song lyrics in Simplified Chinese (简体中文) for a 48-second vocal track. "
+            "Use ONLY [verse] and [chorus] tags in lowercase English brackets. "
+            "Write 4 short singable Simplified Chinese lines for [verse] and 4 short singable Simplified Chinese lines for [chorus]. "
+            "Output ONLY the lyrics with no title, pinyin, translation, or commentary."
+        ),
+    },
+    "japanese": {
+        "vocal_language": "ja",
+        "prompt_cue": "sung in Japanese",
+        "system_instruction": (
+            "Write concise, evocative song lyrics in Japanese (日本語) for a 48-second vocal track. "
+            "Use ONLY [verse] and [chorus] tags in lowercase English brackets. "
+            "Write 4 short singable Japanese lines for [verse] and 4 short singable Japanese lines for [chorus]. "
+            "Output ONLY the lyrics with no title, romaji, translation, or commentary."
+        ),
+    },
+}
+
 _SECTION_RE = re.compile(
-    r"^\s*\[?\s*(verse|chorus|bridge|outro|intro|pre-chorus)(?:\s*\d+)?\s*\]?\s*:?\s*$",
+    r"^\s*[\[【]?\s*(verse|chorus|bridge|outro|intro|pre-chorus|主歌|副歌|桥段|尾声|前奏|Aメロ|Bメロ|サビ|コーラス|ブリッジ)(?:\s*\d+)?\s*[\]】]?\s*[:：]?\s*$",
     re.IGNORECASE,
 )
+_SECTION_TAG_MAP = {
+    "主歌": "verse",
+    "aメロ": "verse",
+    "bメロ": "verse",
+    "副歌": "chorus",
+    "サビ": "chorus",
+    "コーラス": "chorus",
+    "桥段": "bridge",
+    "ブリッジ": "bridge",
+    "尾声": "outro",
+    "前奏": "intro",
+}
 _DANGLING_END_RE = re.compile(
     r"\b(the|a|an|in|on|at|to|of|for|with|and|but|or|my|your|our|from|into|through)\.?$",
     re.IGNORECASE,
 )
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_JAPANESE_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
 
 
-def _clean_lyrics(raw: str, truncated: bool = False) -> str:
+def _normalize_language(language: str | None) -> str:
+    if not language:
+        return "english"
+    normalized = str(language).strip().lower()
+    return normalized if normalized in _LANGUAGE_CONFIG else "english"
+
+
+def _clean_lyrics(raw: str, truncated: bool = False, language: str = "english") -> str:
     """Normalize generated lyrics into clean lowercase [verse]/[chorus] sections."""
     sections = []
     current_tag = None
@@ -41,11 +95,13 @@ def _clean_lyrics(raw: str, truncated: bool = False) -> str:
         if match:
             if current_tag and current_lines:
                 sections.append((current_tag, current_lines))
-            current_tag = f"[{match.group(1).lower()}]"
+            raw_tag = match.group(1).lower()
+            mapped_tag = _SECTION_TAG_MAP.get(raw_tag, raw_tag)
+            current_tag = f"[{mapped_tag}]"
             current_lines = []
             continue
-        # Strip leading markdown bullets or quotes
-        line = line.lstrip("-*• ").strip()
+        # Strip leading markdown bullets without stripping CJK text or punctuation
+        line = line.lstrip("-*•・ ").strip()
         if not line:
             continue
         if current_tag is None:
@@ -53,8 +109,9 @@ def _clean_lyrics(raw: str, truncated: bool = False) -> str:
         current_lines.append(line)
 
     if current_tag and current_lines:
-        # Drop an incomplete trailing line if generation hit max_new_tokens or ends on a dangling word
-        if truncated or _DANGLING_END_RE.search(current_lines[-1]):
+        # Drop an incomplete trailing line if generation hit max_new_tokens or ends on a dangling English word
+        is_dangling_en = language == "english" and bool(_DANGLING_END_RE.search(current_lines[-1]))
+        if truncated or is_dangling_en:
             current_lines = current_lines[:-1]
         if current_lines and not (len(sections) >= 2 and len(current_lines) < 2):
             sections.append((current_tag, current_lines))
@@ -69,7 +126,42 @@ def _clean_lyrics(raw: str, truncated: bool = False) -> str:
     return "\n".join(out).strip()
 
 
-def _fallback_lyrics(prompt: str, theme: str | None) -> str:
+def _matches_language(lyrics: str, language: str) -> bool:
+    if language == "chinese":
+        return len(_CJK_RE.findall(lyrics)) >= 8
+    if language == "japanese":
+        return len(_JAPANESE_RE.findall(lyrics)) >= 8
+    return True
+
+
+def _fallback_lyrics(prompt: str, theme: str | None, language: str = "english") -> str:
+    lang = _normalize_language(language)
+    if lang == "chinese":
+        return (
+            "[verse]\n"
+            "霓虹在雨夜里缓缓闪烁\n"
+            "微弱的信号穿过沉默\n"
+            "每道光影都藏着回忆\n"
+            "在城市尽头轻轻呼唤\n\n"
+            "[chorus]\n"
+            "守住今晚流动的频率\n"
+            "让回声带我们远行\n"
+            "在雨幕与星火之间\n"
+            "所有旋律都回到你身边"
+        )
+    if lang == "japanese":
+        return (
+            "[verse]\n"
+            "雨のネオンが静かに揺れて\n"
+            "遠いノイズが夜を包む\n"
+            "記憶の欠片が光るたび\n"
+            "街の鼓動が胸に響く\n\n"
+            "[chorus]\n"
+            "今夜の周波数を離さないで\n"
+            "響くエコーが風に溶ける\n"
+            "濡れたアスファルトの向こう\n"
+            "すべての波が君へ帰る"
+        )
     subject = (theme or prompt or "midnight").strip()
     return (
         "[verse]\n"
@@ -131,7 +223,11 @@ class LyricGenerator:
             daemon=True,
         ).start()
 
-    def _generate_sync(self, torch, prompt: str, theme: str | None) -> str:
+    def _generate_sync(
+        self, torch, prompt: str, theme: str | None, language: str = "english"
+    ) -> str:
+        lang = _normalize_language(language)
+        lang_cfg = _LANGUAGE_CONFIG[lang]
         prev_threads = torch.get_num_threads()
         torch.set_num_threads(8)
         try:
@@ -141,12 +237,7 @@ class LyricGenerator:
             messages = [
                 {
                     "role": "system",
-                    "content": (
-                        "Write concise, evocative song lyrics for a 48-second vocal track. "
-                        "Use ONLY [verse] and [chorus] tags in lowercase brackets. "
-                        "Write 4 short singable lines for [verse] and 4 short singable lines for [chorus]. "
-                        "Output ONLY the lyrics with no title or commentary."
-                    ),
+                    "content": lang_cfg["system_instruction"],
                 },
                 {"role": "user", "content": user_prompt},
             ]
@@ -170,22 +261,25 @@ class LyricGenerator:
             ).strip()
         finally:
             torch.set_num_threads(prev_threads)
-        cleaned = _clean_lyrics(raw, truncated=truncated)
-        if not cleaned or len(cleaned.splitlines()) < 4:
-            return _fallback_lyrics(prompt, theme)
+        cleaned = _clean_lyrics(raw, truncated=truncated, language=lang)
+        if not cleaned or len(cleaned.splitlines()) < 4 or not _matches_language(cleaned, lang):
+            return _fallback_lyrics(prompt, theme, lang)
         return cleaned
 
-    def generate(self, torch, prompt: str, theme: str | None) -> tuple[str, float]:
+    def generate(
+        self, torch, prompt: str, theme: str | None, language: str = "english"
+    ) -> tuple[str, float]:
+        lang = _normalize_language(language)
         start = time.monotonic()
         if not self._ready.is_set():
             self._trigger_load(torch)
-            return _fallback_lyrics(prompt, theme), round(time.monotonic() - start, 3)
+            return _fallback_lyrics(prompt, theme, lang), round(time.monotonic() - start, 3)
 
         if self._in_flight is not None and not self._in_flight.done():
             print("Lyric generator busy, using fallback", file=sys.stderr, flush=True)
-            return _fallback_lyrics(prompt, theme), round(time.monotonic() - start, 3)
+            return _fallback_lyrics(prompt, theme, lang), round(time.monotonic() - start, 3)
 
-        future = self._executor.submit(self._generate_sync, torch, prompt, theme)
+        future = self._executor.submit(self._generate_sync, torch, prompt, theme, lang)
         self._in_flight = future
         try:
             cleaned = future.result(timeout=self._timeout)
@@ -195,10 +289,10 @@ class LyricGenerator:
                 file=sys.stderr,
                 flush=True,
             )
-            cleaned = _fallback_lyrics(prompt, theme)
+            cleaned = _fallback_lyrics(prompt, theme, lang)
         except Exception as exc:
             print(f"Lyric generation fallback: {exc}", file=sys.stderr, flush=True)
-            cleaned = _fallback_lyrics(prompt, theme)
+            cleaned = _fallback_lyrics(prompt, theme, lang)
         return cleaned, round(time.monotonic() - start, 3)
 
 
@@ -241,12 +335,29 @@ def load_model():
     return pipe, torch, decoder_hook
 
 
-def generate(pipe, torch, decoder_hook, lyric_gen, prompt, duration, vocals=False, lyric_theme=None):
+def generate(
+    pipe,
+    torch,
+    decoder_hook,
+    lyric_gen,
+    prompt,
+    duration,
+    vocals=False,
+    lyric_theme=None,
+    lyric_language="english",
+):
+    lang = _normalize_language(lyric_language)
+    lang_cfg = _LANGUAGE_CONFIG[lang]
     lyrics = "[Instrumental]"
     lyric_seconds = None
+    vocal_language = "en"
     if vocals:
-        lyrics, lyric_seconds = lyric_gen.generate(torch, prompt, lyric_theme)
-        full_prompt = f"{prompt}. Clear expressive lead vocals, well-enunciated singing."
+        lyrics, lyric_seconds = lyric_gen.generate(torch, prompt, lyric_theme, lang)
+        vocal_language = lang_cfg["vocal_language"]
+        full_prompt = (
+            f"{prompt}. Clear expressive lead vocals, well-enunciated singing, "
+            f"{lang_cfg['prompt_cue']}."
+        )
     else:
         full_prompt = f"{prompt}. Instrumental music, no vocals."
 
@@ -256,6 +367,7 @@ def generate(pipe, torch, decoder_hook, lyric_gen, prompt, duration, vocals=Fals
         audio = pipe(
             prompt=full_prompt,
             lyrics=lyrics,
+            vocal_language=vocal_language,
             audio_duration=duration,
             guidance_scale=1.0,
             num_inference_steps=8,
@@ -312,6 +424,7 @@ def main():
                     request["seconds"],
                     vocals=bool(request.get("vocals", False)),
                     lyric_theme=request.get("lyric_theme"),
+                    lyric_language=request.get("lyric_language", "english"),
                 )
             except Exception as exc:
                 send({"type": "error", "message": str(exc)})

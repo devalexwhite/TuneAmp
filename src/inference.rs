@@ -53,6 +53,7 @@ struct Request<'a> {
     vocals: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     lyric_theme: Option<&'a str>,
+    lyric_language: &'a str,
 }
 
 pub struct WorkerConfig {
@@ -110,6 +111,7 @@ impl Worker {
         prompt: &str,
         vocals: bool,
         lyric_theme: Option<&str>,
+        lyric_language: &str,
     ) -> Result<(Vec<u8>, Benchmark, Option<String>)> {
         let seconds = if vocals {
             VOCAL_SEGMENT_SECONDS
@@ -122,6 +124,7 @@ impl Worker {
             seconds,
             vocals,
             lyric_theme,
+            lyric_language,
         })?;
         request.push(b'\n');
         timeout(Duration::from_secs(180), async {
