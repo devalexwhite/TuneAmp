@@ -8,7 +8,7 @@ const vocalsControl = vocalsToggle.closest(".vocals-control");
 const vocalsHint = byId("vocals-hint");
 const themeField = byId("theme-field");
 const lyricTheme = byId("lyric-theme");
-const langButtons = [...document.querySelectorAll("#lyric-language button")];
+const langInputs = [...document.querySelectorAll('#lyric-language input[type="radio"]')];
 const pills = [...document.querySelectorAll(".pills button")];
 const audio = byId("audio");
 const play = byId("play");
@@ -27,6 +27,11 @@ const LANGUAGE_LABELS = {
     english: "English",
     chinese: "Chinese",
     japanese: "Japanese",
+};
+const LANGUAGE_BCP47 = {
+    english: "en",
+    chinese: "zh-Hans",
+    japanese: "ja",
 };
 let wantsAudio = false;
 let streamId = null;
@@ -67,6 +72,7 @@ function render() {
     if (station?.vocals && station?.current_lyrics) {
         const lang = station.lyric_language ?? "english";
         lyricsText.dataset.lang = lang;
+        lyricsText.lang = LANGUAGE_BCP47[lang] ?? "en";
         if (lyricsText.textContent !== station.current_lyrics) {
             lyricsText.textContent = station.current_lyrics;
             lyricsText.scrollTop = 0;
@@ -75,6 +81,7 @@ function render() {
     } else {
         if (lyricsText.textContent !== "") lyricsText.textContent = "";
         delete lyricsText.dataset.lang;
+        lyricsText.removeAttribute("lang");
         lyricsBox.hidden = true;
     }
 
@@ -93,15 +100,10 @@ function render() {
     play.disabled = tuning || !station || phase === "failed";
     play.dataset.playing = isPlaying;
     play.setAttribute("aria-label", isPlaying ? "Pause" : "Play");
-    for (const button of langButtons) {
-    button.addEventListener("click", () => {
-        lyricLanguage = button.dataset.lang;
-        for (const candidate of langButtons) {
-            candidate.setAttribute("aria-checked", String(candidate === button));
-        }
-    });
-}
-for (const pill of pills) {
+    for (const input of langInputs) {
+        input.disabled = tuning;
+    }
+    for (const pill of pills) {
         pill.disabled = tuning;
         pill.setAttribute("aria-pressed", pill.textContent === station?.genre);
     }
@@ -279,12 +281,9 @@ vocalsToggle.addEventListener("click", () => {
     themeField.hidden = !vocalsEnabled;
     if (vocalsEnabled) lyricTheme.focus();
 });
-for (const button of langButtons) {
-    button.addEventListener("click", () => {
-        lyricLanguage = button.dataset.lang;
-        for (const candidate of langButtons) {
-            candidate.setAttribute("aria-checked", String(candidate === button));
-        }
+for (const input of langInputs) {
+    input.addEventListener("change", () => {
+        if (input.checked) lyricLanguage = input.value;
     });
 }
 for (const pill of pills) {

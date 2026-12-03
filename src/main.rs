@@ -132,6 +132,22 @@ async fn status(State(radio): State<Arc<Radio>>) -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], Json(radio.status()))
 }
 
+#[derive(Default)]
+enum RawLyricLanguage {
+    #[default]
+    Omitted,
+    Value(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for RawLyricLanguage {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde_json::Value::deserialize(deserializer).map(Self::Value)
+    }
+}
+
 #[derive(Deserialize)]
 struct TuneRequest {
     genre: String,
@@ -140,7 +156,7 @@ struct TuneRequest {
     #[serde(default)]
     lyric_theme: Option<String>,
     #[serde(default)]
-    lyric_language: Option<String>,
+    lyric_language: RawLyricLanguage,
 }
 
 async fn tune(
@@ -178,11 +194,18 @@ async fn tune(
         None => None,
     };
     let lyric_language = match request.lyric_language {
-        Some(raw) => LyricLanguage::parse(&raw).ok_or((
-            StatusCode::BAD_REQUEST,
-            "Lyric language must be english, chinese, or japanese.",
-        ))?,
-        None => LyricLanguage::English,
+        RawLyricLanguage::Omitted => LyricLanguage::English,
+        RawLyricLanguage::Value(serde_json::Value::String(raw)) => LyricLanguage::parse(&raw)
+            .ok_or((
+                StatusCode::BAD_REQUEST,
+                "Lyric language must be english, chinese, or japanese.",
+            ))?,
+        RawLyricLanguage::Value(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Lyric language must be english, chinese, or japanese.",
+            ));
+        }
     };
     Ok((
         StatusCode::ACCEPTED,
@@ -293,7 +316,7 @@ mod tests {
                     genre,
                     vocals: false,
                     lyric_theme: None,
-                    lyric_language: None,
+                    lyric_language: RawLyricLanguage::Omitted,
                 }),
             )
             .await;
@@ -308,7 +331,7 @@ mod tests {
         let req: TuneRequest = serde_json::from_str(r#"{"genre":"Cyberpunk Noir"}"#).unwrap();
         assert!(!req.vocals);
         assert!(req.lyric_theme.is_none());
-        assert!(req.lyric_language.is_none());
+        assert!(matches!(req.lyric_language, RawLyricLanguage::Omitted));
 
         let (code, Json(status)) = tune(State(radio.clone()), Json(req)).await.unwrap();
         assert_eq!(code, StatusCode::ACCEPTED);
@@ -323,7 +346,7 @@ mod tests {
                     genre: "Blade Runner Synthwave".to_owned(),
                     vocals: true,
                     lyric_theme: Some(theme),
-                    lyric_language: None,
+                    lyric_language: RawLyricLanguage::Omitted,
                 }),
             )
             .await;
@@ -335,41 +358,51 @@ mod tests {
     async fn tune_request_supports_lyric_languages_and_rejects_invalid() {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
 
-        for (raw, expected) in [
-            (None, "english"),
-            (Some("english"), "english"),
-            (Some("chinese"), "chinese"),
-            (Some("japanese"), "japanese"),
-            (Some("  Chinese "), "chinese"),
+        for (payload, expected) in [
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_theme":"neon rain"}"#,
+                "english",
+            ),
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"english"}"#,
+                "english",
+            ),
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"chinese"}"#,
+                "chinese",
+            ),
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"japanese"}"#,
+                "japanese",
+            ),
+            (
+                r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"  Chinese "}"#,
+                "chinese",
+            ),
         ] {
-            let (code, Json(status)) = tune(
-                State(radio.clone()),
-                Json(TuneRequest {
-                    genre: "Blade Runner Synthwave".to_owned(),
-                    vocals: true,
-                    lyric_theme: Some("neon rain".to_owned()),
-                    lyric_language: raw.map(str::to_owned),
-                }),
-            )
-            .await
-            .unwrap();
+            let req: TuneRequest = serde_json::from_str(payload).unwrap();
+            let (code, Json(status)) = tune(State(radio.clone()), Json(req)).await.unwrap();
             assert_eq!(code, StatusCode::ACCEPTED);
             let status = serde_json::to_value(status).unwrap();
             assert_eq!(status["station"]["lyric_language"], expected);
         }
 
-        for invalid in ["", "   ", "french", "spanish", "zh", "ja"] {
-            let result = tune(
-                State(radio.clone()),
-                Json(TuneRequest {
-                    genre: "Blade Runner Synthwave".to_owned(),
-                    vocals: true,
-                    lyric_theme: None,
-                    lyric_language: Some(invalid.to_owned()),
-                }),
-            )
-            .await;
-            assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
+        for invalid_payload in [
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":""}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"   "}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"french"}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":"zh"}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":null}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":123}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":["chinese"]}"#,
+            r#"{"genre":"Blade Runner Synthwave","vocals":true,"lyric_language":true}"#,
+        ] {
+            let req: TuneRequest = serde_json::from_str(invalid_payload).unwrap();
+            let result = tune(State(radio.clone()), Json(req)).await;
+            assert!(
+                matches!(result, Err((StatusCode::BAD_REQUEST, _))),
+                "expected 400 for payload: {invalid_payload}"
+            );
         }
     }
 }

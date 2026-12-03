@@ -52,9 +52,18 @@
                         <div class="language-field">
                             <span class="field-label" id="lyric-language-label">Language</span>
                             <div class="lang-group" id="lyric-language" role="radiogroup" aria-labelledby="lyric-language-label">
-                                <button type="button" role="radio" aria-checked="true" data-lang="english">English</button>
-                                <button type="button" role="radio" aria-checked="false" data-lang="chinese">Chinese</button>
-                                <button type="button" role="radio" aria-checked="false" data-lang="japanese">Japanese</button>
+                                <label class="lang-option">
+                                    <input type="radio" name="lyric_language" value="english" checked>
+                                    <span>English</span>
+                                </label>
+                                <label class="lang-option">
+                                    <input type="radio" name="lyric_language" value="chinese">
+                                    <span>Chinese</span>
+                                </label>
+                                <label class="lang-option">
+                                    <input type="radio" name="lyric_language" value="japanese">
+                                    <span>Japanese</span>
+                                </label>
                             </div>
                         </div>
                         <label for="lyric-theme">Lyric theme</label>

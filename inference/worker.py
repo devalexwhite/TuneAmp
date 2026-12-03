@@ -71,7 +71,7 @@ _DANGLING_END_RE = re.compile(
     re.IGNORECASE,
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_JAPANESE_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
+_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 
 
 def _normalize_language(language: str | None) -> str:
@@ -126,11 +126,26 @@ def _clean_lyrics(raw: str, truncated: bool = False, language: str = "english") 
     return "\n".join(out).strip()
 
 
+def _has_verse_and_chorus(lyrics: str) -> bool:
+    section_lines: dict[str, int] = {}
+    current = None
+    for raw_line in lyrics.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line.lower()
+            section_lines.setdefault(current, 0)
+        elif current is not None:
+            section_lines[current] = section_lines.get(current, 0) + 1
+    return section_lines.get("[verse]", 0) >= 1 and section_lines.get("[chorus]", 0) >= 1
+
+
 def _matches_language(lyrics: str, language: str) -> bool:
     if language == "chinese":
-        return len(_CJK_RE.findall(lyrics)) >= 8
+        return len(_CJK_RE.findall(lyrics)) >= 8 and not _KANA_RE.search(lyrics)
     if language == "japanese":
-        return len(_JAPANESE_RE.findall(lyrics)) >= 8
+        return len(_KANA_RE.findall(lyrics)) >= 4
     return True
 
 
@@ -262,7 +277,12 @@ class LyricGenerator:
         finally:
             torch.set_num_threads(prev_threads)
         cleaned = _clean_lyrics(raw, truncated=truncated, language=lang)
-        if not cleaned or len(cleaned.splitlines()) < 4 or not _matches_language(cleaned, lang):
+        if (
+            not cleaned
+            or len(cleaned.splitlines()) < 4
+            or not _has_verse_and_chorus(cleaned)
+            or not _matches_language(cleaned, lang)
+        ):
             return _fallback_lyrics(prompt, theme, lang)
         return cleaned
 
