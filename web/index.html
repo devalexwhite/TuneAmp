@@ -16,7 +16,7 @@
                 <span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
                 <span>Tune<span class="brand-amp">Amp</span></span>
             </div>
-            <div class="engine"><span class="light" id="engine-light"></span><span id="engine-label">Starting engine</span></div>
+            <div class="engine"><span class="light" id="engine-light" aria-hidden="true"></span><span id="engine-label">Starting engine</span></div>
         </div>
     </header>
 
@@ -38,6 +38,17 @@
                         <input id="genre" name="genre" type="text" required maxlength="160" autocomplete="off" placeholder="e.g. slow synths in the rain">
                         <button class="tune-button" type="submit">Tune <span aria-hidden="true">↗</span></button>
                     </div>
+                    <div class="vocals-control">
+                        <button class="vocals-toggle" id="vocals-toggle" type="button" role="switch" aria-checked="false">
+                            <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                            <span class="toggle-label">Vocals / Lyrics</span>
+                        </button>
+                        <span class="toggle-hint" id="vocals-hint">Instrumental</span>
+                    </div>
+                    <div class="theme-field" id="theme-field" hidden>
+                        <label for="lyric-theme">Lyric theme</label>
+                        <input id="lyric-theme" name="lyric_theme" type="text" maxlength="160" autocomplete="off" placeholder="Theme (optional, e.g. neon rain, late-night drive, lost androids)...">
+                    </div>
                 </form>
                 <div class="presets">
                     <p id="preset-label">Quick tune</p>
@@ -56,7 +67,10 @@
             <section class="panel player" aria-labelledby="station-name">
                 <div class="player-top">
                     <span class="panel-label">Current station</span>
-                    <span class="state" id="station-state" role="status"><span class="light" aria-hidden="true"></span><span id="state-label">Standby</span></span>
+                    <div class="player-badges">
+                        <span class="mode-badge" id="station-mode" hidden>Vocals</span>
+                        <span class="state" id="station-state" role="status"><span class="light" aria-hidden="true"></span><span id="state-label">Standby</span></span>
+                    </div>
                 </div>
                 <h2 id="station-name">No station tuned</h2>
                 <div class="spectrum" aria-hidden="true">
@@ -73,6 +87,10 @@
                         <label for="level">Volume</label>
                         <input type="range" id="level" min="0" max="100" value="75">
                     </div>
+                </div>
+                <div class="lyrics-box" id="lyrics-box" hidden>
+                    <p class="lyrics-label">Generated lyrics</p>
+                    <pre class="lyrics-text" id="lyrics-text"></pre>
                 </div>
                 <audio id="audio" preload="none"></audio>
             </section>

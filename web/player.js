@@ -3,6 +3,11 @@
 const byId = (id) => document.getElementById(id);
 const form = byId("tune-form");
 const genre = byId("genre");
+const vocalsToggle = byId("vocals-toggle");
+const vocalsControl = vocalsToggle.closest(".vocals-control");
+const vocalsHint = byId("vocals-hint");
+const themeField = byId("theme-field");
+const lyricTheme = byId("lyric-theme");
 const pills = [...document.querySelectorAll(".pills button")];
 const audio = byId("audio");
 const play = byId("play");
@@ -13,6 +18,7 @@ const graph = canvas.getContext("2d");
 let status;
 let revision = 0;
 let tuning = false;
+let vocalsEnabled = false;
 let reachable = true;
 let wantsAudio = false;
 let streamId = null;
@@ -37,10 +43,20 @@ function render() {
     byId("gpu-label").textContent = worker?.gpu ? `${worker.gpu} · ${worker.precision}` : "CUDA · BF16";
 
     byId("station-name").textContent = station?.genre ?? "No station tuned";
+    byId("station-mode").hidden = !station?.vocals;
     byId("station-state").dataset.phase = phase;
     byId("state-label").textContent = ({
         idle: "Standby", buffering: "Buffering", live: "On air", failed: "Offline",
     })[phase];
+
+    const lyricsBox = byId("lyrics-box");
+    const lyricsText = byId("lyrics-text");
+    if (station?.vocals && station?.current_lyrics) {
+        lyricsText.textContent = station.current_lyrics;
+        lyricsBox.hidden = false;
+    } else {
+        lyricsBox.hidden = true;
+    }
 
     let label = "Waiting for a station";
     if (station) {
@@ -156,10 +172,15 @@ async function tune() {
     render();
 
     try {
+        const theme = vocalsEnabled ? lyricTheme.value.trim() : "";
         const response = await fetch("/api/station", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ genre: prompt }),
+            body: JSON.stringify({
+                genre: prompt,
+                vocals: vocalsEnabled,
+                lyric_theme: theme || null,
+            }),
             signal: AbortSignal.timeout(5000),
         });
         if (!response.ok) {
@@ -220,6 +241,14 @@ function animate() {
 form.addEventListener("submit", (event) => {
     event.preventDefault();
     tune();
+});
+vocalsToggle.addEventListener("click", () => {
+    vocalsEnabled = !vocalsEnabled;
+    vocalsToggle.setAttribute("aria-checked", String(vocalsEnabled));
+    vocalsControl.dataset.vocals = String(vocalsEnabled);
+    vocalsHint.textContent = vocalsEnabled ? "Vocals · 48s tracks" : "Instrumental";
+    themeField.hidden = !vocalsEnabled;
+    if (vocalsEnabled) lyricTheme.focus();
 });
 for (const pill of pills) {
     pill.addEventListener("click", () => {

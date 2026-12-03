@@ -32,6 +32,11 @@ pub enum Phase {
 struct StationStatus {
     id: u64,
     genre: String,
+    vocals: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lyric_theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_lyrics: Option<String>,
     phase: Phase,
     segments_generated: u64,
     transitions: u64,
@@ -57,6 +62,8 @@ pub struct Station {
     pub cancelled: CancellationToken,
     pub audio: broadcast::Sender<Bytes>,
     prompt: String,
+    vocals: bool,
+    lyric_theme: Option<String>,
     segments: mpsc::Sender<Vec<u8>>,
     status: Mutex<StationStatus>,
 }
@@ -65,6 +72,8 @@ impl Station {
     fn new(
         id: u64,
         genre: String,
+        vocals: bool,
+        lyric_theme: Option<String>,
         cancelled: CancellationToken,
     ) -> (Arc<Self>, mpsc::Receiver<Vec<u8>>) {
         let (segments, queue) = mpsc::channel(2);
@@ -73,6 +82,9 @@ impl Station {
         let status = Mutex::new(StationStatus {
             id,
             genre,
+            vocals,
+            lyric_theme: lyric_theme.clone(),
+            current_lyrics: None,
             phase: Phase::Buffering,
             segments_generated: 0,
             transitions: 0,
@@ -84,6 +96,8 @@ impl Station {
                 cancelled,
                 audio,
                 prompt,
+                vocals,
+                lyric_theme,
                 segments,
                 status,
             }),
@@ -99,12 +113,16 @@ impl Station {
         self.status.lock().unwrap().transitions += 1;
     }
 
-    fn note_segment(&self, benchmark: Benchmark) {
+    fn note_segment(&self, benchmark: Benchmark, lyrics: Option<String>) {
         let mut status = self.status.lock().unwrap();
         status.segments_generated += 1;
+        if lyrics.is_some() {
+            status.current_lyrics = lyrics;
+        }
         tracing::info!(
             station = self.id,
             segment = status.segments_generated,
+            vocals = self.vocals,
             ?benchmark,
             "generated music"
         );
@@ -129,14 +147,15 @@ impl Radio {
         }
     }
 
-    pub fn tune(&self, genre: String) -> Status {
+    pub fn tune(&self, genre: String, vocals: bool, lyric_theme: Option<String>) -> Status {
         let mut tuned = None;
         self.selected.send_modify(|selected| {
             if let Some(station) = selected.take() {
                 station.cancelled.cancel();
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let (station, queue) = Station::new(id, genre, self.shutdown.child_token());
+            let (station, queue) =
+                Station::new(id, genre, vocals, lyric_theme, self.shutdown.child_token());
             tokio::spawn(audio::broadcast(station.clone(), queue));
             *selected = Some(station.clone());
             tuned = Some(station);
@@ -213,13 +232,19 @@ impl Radio {
             };
             // A retune can discard this result, but let the request finish to preserve
             // the worker's framing and keep the loaded model available for the new station.
-            let (mut pcm, benchmark) = worker.generate(&station.prompt).await?;
+            let (mut pcm, benchmark, lyrics) = worker
+                .generate(
+                    &station.prompt,
+                    station.vocals,
+                    station.lyric_theme.as_deref(),
+                )
+                .await?;
             if !station.cancelled.is_cancelled() {
                 if let Err(error) = audio::trim_quiet_edges(&mut pcm) {
                     tracing::warn!(station = station.id, %error, "skipped quiet audio");
                     continue;
                 }
-                station.note_segment(benchmark);
+                station.note_segment(benchmark, lyrics);
                 permit.send(pcm);
             }
         }
