@@ -13,7 +13,7 @@ import unicodedata
 MODEL = "Runware/acestep-v15-turbo-diffusers"
 REVISION = "be23effe449c5957947f3020fd63bee23c64abe4"
 LYRIC_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
-LYRIC_MAX_NEW_TOKENS = 112
+LYRIC_MAX_NEW_TOKENS = 160
 LYRIC_TIMEOUT_SECONDS = 12.0
 SAMPLE_RATE = 48_000
 MIB = 1024**2
@@ -28,31 +28,77 @@ _LANGUAGE_CONFIG = {
             "Write 4 short singable lines for [verse] and 4 short singable lines for [chorus]. "
             "Output ONLY the lyrics with no title or commentary."
         ),
+        "user_prefix": "Genre/style",
+        "theme_prefix": "Lyric theme",
+        "user_suffix": "",
+        "few_shot": [],
     },
     "chinese": {
         "vocal_language": "zh",
         "prompt_cue": "sung in Mandarin Chinese",
         "system_instruction": (
-            "Write concise, evocative song lyrics in Simplified Chinese (简体中文) for a 48-second vocal track. "
-            "Use ONLY [verse] and [chorus] tags in lowercase English brackets. "
-            "Write 4 short singable Simplified Chinese lines for [verse] and 4 short singable Simplified Chinese lines for [chorus]. "
-            "Output ONLY the lyrics with no title, pinyin, translation, or commentary."
+            "你是一位专业中文作词人。请严格用简体中文为一段48秒的歌曲写歌词。"
+            "只使用 [verse] 和 [chorus] 两个英文小写标签。"
+            "[verse] 写4句简短好唱的简体中文歌词，[chorus] 写4句简短好唱的简体中文歌词。"
+            "只输出歌词本身，不要英文歌词、标题、拼音、翻译或任何解释。"
         ),
+        "user_prefix": "曲风",
+        "theme_prefix": "主题",
+        "user_suffix": "\n请严格用简体中文创作全新歌词：",
+        "few_shot": [
+            {"role": "user", "content": "曲风：synthwave\n主题：rain"},
+            {
+                "role": "assistant",
+                "content": (
+                    "[verse]\n"
+                    "霓虹照亮雨夜的街\n"
+                    "微风吹过寂静长夜\n"
+                    "心跳跟着节拍回响\n"
+                    "灯光倒映在你眼底\n\n"
+                    "[chorus]\n"
+                    "带我穿过这片星空\n"
+                    "让旋律在夜色流动\n"
+                    "不再害怕黑夜太长\n"
+                    "歌声陪你直到天亮"
+                ),
+            },
+        ],
     },
     "japanese": {
         "vocal_language": "ja",
         "prompt_cue": "sung in Japanese",
         "system_instruction": (
-            "Write concise, evocative song lyrics in Japanese (日本語) for a 48-second vocal track. "
-            "Use ONLY [verse] and [chorus] tags in lowercase English brackets. "
-            "Write 4 short singable Japanese lines for [verse] and 4 short singable Japanese lines for [chorus]. "
-            "Output ONLY the lyrics with no title, romaji, translation, or commentary."
+            "あなたはプロの日本語作詞家です。48秒の曲のために、必ず日本語（ひらがな・カタカナ・漢字）だけで歌詞を書いてください。"
+            "セクションタグは小文字の英語で [verse] と [chorus] のみを使ってください。"
+            "[verse] に短い4行、[chorus] に短い4行の歌いやすい日本語の歌詞を書いてください。"
+            "英語の歌詞、タイトル、ローマ字、翻訳、説明は書かず、歌詞だけを出力してください。"
         ),
+        "user_prefix": "ジャンル",
+        "theme_prefix": "テーマ",
+        "user_suffix": "\n必ず日本語だけで新しい歌詞を書いてください：",
+        "few_shot": [
+            {"role": "user", "content": "ジャンル：synthwave\nテーマ：rain"},
+            {
+                "role": "assistant",
+                "content": (
+                    "[verse]\n"
+                    "雨上がりの街に光が揺れる\n"
+                    "遠いビートが胸に響いて\n"
+                    "静かな夜を歩いていく\n"
+                    "ネオンの影がそっと微笑む\n\n"
+                    "[chorus]\n"
+                    "この夜空を越えていこう\n"
+                    "メロディが風に溶けていく\n"
+                    "言葉より確かな想いを\n"
+                    "今夜君に届けたい"
+                ),
+            },
+        ],
     },
 }
 
 _SECTION_RE = re.compile(
-    r"^\s*[\[【]?\s*(verse|chorus|bridge|outro|intro|pre-chorus|主歌|副歌|桥段|尾声|前奏|Aメロ|Bメロ|サビ|コーラス|ブリッジ)(?:\s*\d+)?\s*[\]】]?\s*[:：]?\s*$",
+    r"^\s*[\[【(（]?\s*(verse|chorus|bridge|outro|intro|pre-chorus|主歌|副歌|桥段|尾声|前奏|Aメロ|Bメロ|サビ|コーラス|ブリッジ)(?:\s*\d+)?\s*[\]】)）]?\s*[:：]?\s*$",
     re.IGNORECASE,
 )
 _SECTION_TAG_MAP = {
@@ -248,14 +294,17 @@ class LyricGenerator:
         prev_threads = torch.get_num_threads()
         torch.set_num_threads(8)
         try:
-            user_prompt = f"Genre/style: {prompt}"
+            user_prompt = f"{lang_cfg['user_prefix']}: {prompt}"
             if theme:
-                user_prompt += f"\nLyric theme: {theme}"
+                user_prompt += f"\n{lang_cfg['theme_prefix']}: {theme}"
+            if lang_cfg["user_suffix"]:
+                user_prompt += lang_cfg["user_suffix"]
             messages = [
                 {
                     "role": "system",
                     "content": lang_cfg["system_instruction"],
                 },
+                *lang_cfg["few_shot"],
                 {"role": "user", "content": user_prompt},
             ]
             text = self._tokenizer.apply_chat_template(
@@ -377,8 +426,9 @@ def generate(
         lyrics, lyric_seconds = lyric_gen.generate(torch, prompt, lyric_theme, lang)
         vocal_language = lang_cfg["vocal_language"]
         full_prompt = (
-            f"{prompt}. Clear expressive lead vocals, well-enunciated singing, "
-            f"{lang_cfg['prompt_cue']}."
+            f"Vocal-forward song {lang_cfg['prompt_cue']}, "
+            f"clear expressive lead vocals entering early, well-enunciated singing, "
+            f"{prompt}."
         )
     else:
         full_prompt = f"{prompt}. Instrumental music, no vocals."
