@@ -133,6 +133,15 @@ fn router(radio: Arc<Radio>, auth: Arc<auth::Auth>) -> Router {
             }),
         )
         .route(
+            "/city-traffic.mjs",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../web/city-traffic.mjs"),
+                )
+            }),
+        )
+        .route(
             "/vendor/three.module.min.js",
             get(|| async {
                 asset(

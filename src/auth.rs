@@ -200,7 +200,11 @@ async fn public_request(credentials: &Credentials, request: Request, next: Next)
     } else if reading
         && !matches!(
             path,
-            "/player.js" | "/city.js" | "/vendor/three.module.min.js" | "/stream"
+            "/player.js"
+                | "/city.js"
+                | "/city-traffic.mjs"
+                | "/vendor/three.module.min.js"
+                | "/stream"
         )
         && !path.starts_with("/stream/")
     {
