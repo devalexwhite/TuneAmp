@@ -37,6 +37,7 @@ const LANGUAGE_BCP47 = {
 };
 let wantsAudio = false;
 let streamId = null;
+let streamToken = null;
 let streamAttempt = 0;
 let playback = "idle";
 let audioContext;
@@ -201,16 +202,20 @@ function closeLevelsStream() {
     serverLevelsAt = 0;
 }
 
-function openLevelsStream(stationId) {
+function openLevelsStream(stationId, token) {
     if (typeof EventSource === "undefined" || stationId == null) return;
     if (levelsSource && levelsStationId === stationId) return;
     closeLevelsStream();
     levelsStationId = stationId;
-    const source = new EventSource(`/api/levels/${stationId}`);
+    const query = token ? `?c=${encodeURIComponent(token)}` : "";
+    const source = new EventSource(`/api/levels/${stationId}${query}`);
     source.onmessage = (event) => {
         if (source !== levelsSource) return;
         try {
             const data = JSON.parse(event.data);
+            if (data.origin_ms != null && Number.isFinite(Number(data.origin_ms))) {
+                levelsAnchorStreamMs = Number(data.origin_ms);
+            }
             const frame = {
                 streamMs: Number.isFinite(Number(data.stream_ms)) ? Number(data.stream_ms) : null,
                 low: Math.max(0, Math.min(1, Number(data.low) || 0)),
@@ -258,9 +263,12 @@ function sampleAlignedServerLevels() {
 
 function disconnect(next = "idle") {
     playback = next;
+    lastAnalyserSignalAt = 0;
+    playbackStartedAt = 0;
     closeLevelsStream();
     if (streamId !== null) {
         streamId = null;
+        streamToken = null;
         streamAttempt++;
         internalPause = true;
         try {
@@ -283,9 +291,11 @@ function synchronize() {
     if (!tuning && wantsAudio && streamId === null && station) {
         const attempt = ++streamAttempt;
         streamId = station.id;
+        streamToken = `${Date.now().toString(36)}-${attempt}`;
         playback = "connecting";
-        openLevelsStream(station.id);
-        audio.src = `/api/stream/${station.id}`;
+        lastAnalyserSignalAt = 0;
+        openLevelsStream(station.id, streamToken);
+        audio.src = `/api/stream/${station.id}?c=${encodeURIComponent(streamToken)}`;
         audio.play().catch(() => {
             if (streamAttempt !== attempt) return;
             wantsAudio = false;
@@ -439,6 +449,7 @@ function drawSpectrum(mode) {
 function stopSpectrum() {
     cancelAnimationFrame(animation);
     animation = 0;
+    lastAnalyserSignalAt = 0;
     activeAudioSource = "idle";
     audioBands.bass = audioBands.mid = audioBands.treble = 0;
     drawSpectrum("idle");
@@ -526,10 +537,11 @@ audio.addEventListener("play", resumeAudioContext);
 audio.addEventListener("playing", () => {
     if (streamId === null) return;
     playback = "playing";
+    lastAnalyserSignalAt = 0;
     playbackStartedAt = performance.now();
     connectCityAudio();
     resumeAudioContext();
-    openLevelsStream(streamId);
+    openLevelsStream(streamId, streamToken);
     startSpectrum();
     render();
 });

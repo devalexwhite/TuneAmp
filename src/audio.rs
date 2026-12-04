@@ -98,8 +98,10 @@ impl Biquad {
 struct ChannelBank {
     low_lp1: Biquad,
     low_lp2: Biquad,
-    mid_hp: Biquad,
-    mid_lp: Biquad,
+    mid_hp1: Biquad,
+    mid_hp2: Biquad,
+    mid_lp1: Biquad,
+    mid_lp2: Biquad,
     high_hp1: Biquad,
     high_hp2: Biquad,
 }
@@ -110,8 +112,10 @@ impl Default for ChannelBank {
         Self {
             low_lp1: Biquad::lowpass(250.0, sr),
             low_lp2: Biquad::lowpass(250.0, sr),
-            mid_hp: Biquad::highpass(250.0, sr),
-            mid_lp: Biquad::lowpass(2000.0, sr),
+            mid_hp1: Biquad::highpass(250.0, sr),
+            mid_hp2: Biquad::highpass(250.0, sr),
+            mid_lp1: Biquad::lowpass(2000.0, sr),
+            mid_lp2: Biquad::lowpass(2000.0, sr),
             high_hp1: Biquad::highpass(2000.0, sr),
             high_hp2: Biquad::highpass(2000.0, sr),
         }
@@ -121,7 +125,8 @@ impl Default for ChannelBank {
 impl ChannelBank {
     fn process(&mut self, sample: f32) -> (f32, f32, f32) {
         let low = self.low_lp2.process(self.low_lp1.process(sample));
-        let mid = self.mid_lp.process(self.mid_hp.process(sample));
+        let mid_hp = self.mid_hp2.process(self.mid_hp1.process(sample));
+        let mid = self.mid_lp2.process(self.mid_lp1.process(mid_hp));
         let high = self.high_hp2.process(self.high_hp1.process(sample));
         (low, mid, high)
     }
@@ -546,8 +551,10 @@ mod tests {
         for bank in [&meter.left, &meter.right] {
             check_biquad(&bank.low_lp1);
             check_biquad(&bank.low_lp2);
-            check_biquad(&bank.mid_hp);
-            check_biquad(&bank.mid_lp);
+            check_biquad(&bank.mid_hp1);
+            check_biquad(&bank.mid_hp2);
+            check_biquad(&bank.mid_lp1);
+            check_biquad(&bank.mid_lp2);
             check_biquad(&bank.high_hp1);
             check_biquad(&bank.high_hp2);
         }
@@ -574,6 +581,24 @@ mod tests {
         assert!(
             recovered.mid > 0.6,
             "expected meter to recover after NaN/Inf, got {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn band_meter_mid_lr4_attenuates_out_of_band_sines() {
+        let frames = SAMPLE_RATE / 10;
+        let mut low_meter = BandMeter::default();
+        let low = low_meter.analyze_pcm(&sine_pcm(100.0, 0.5, frames));
+        assert!(
+            low.low > low.mid + 0.35,
+            "expected LR4 mid HPF to attenuate 100 Hz sine, got {low:?}"
+        );
+
+        let mut high_meter = BandMeter::default();
+        let high = high_meter.analyze_pcm(&sine_pcm(5000.0, 0.5, frames));
+        assert!(
+            high.high > high.mid + 0.35,
+            "expected LR4 mid LPF to attenuate 5000 Hz sine, got {high:?}"
         );
     }
 }

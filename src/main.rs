@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{StatusCode, header},
     middleware,
     response::{
@@ -23,7 +23,7 @@ use axum::{
     },
     routing::{get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -261,14 +261,28 @@ async fn tune(
     ))
 }
 
+#[derive(Default, Deserialize)]
+struct ClientQuery {
+    c: Option<String>,
+}
+
+fn sanitize_client_token(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|token| !token.is_empty() && token.len() <= 64)
+}
+
 async fn stream(
     State(radio): State<Arc<Radio>>,
     Path(station_id): Path<u64>,
+    Query(query): Query<ClientQuery>,
 ) -> Result<Response, StatusCode> {
     let mut listener = radio.listen(station_id).map_err(|error| match error {
         ListenError::StationNotFound => StatusCode::NOT_FOUND,
         ListenError::StationUnavailable => StatusCode::SERVICE_UNAVAILABLE,
     })?;
+    if let Some(token) = sanitize_client_token(query.c.as_deref()) {
+        listener.station.record_listener_origin(token);
+    }
     let body = async_stream::stream! {
         loop {
             tokio::select! {
@@ -299,9 +313,18 @@ async fn stream_headers(
     Ok(STREAM_HEADERS)
 }
 
+#[derive(Serialize)]
+struct LevelsEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_ms: Option<u64>,
+    #[serde(flatten)]
+    levels: audio::AudioLevels,
+}
+
 async fn levels(
     State(radio): State<Arc<Radio>>,
     Path(station_id): Path<u64>,
+    Query(query): Query<ClientQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let station = radio
         .station()
@@ -310,11 +333,28 @@ async fn levels(
     if station.cancelled.is_cancelled() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let mut rx = station.subscribe_levels();
+    let token = sanitize_client_token(query.c.as_deref());
+    let (origin_ms, buffered, mut rx) = station.levels_snapshot(token);
     let stream = async_stream::stream! {
-        let initial = *rx.borrow_and_update();
-        if let Ok(data) = serde_json::to_string(&initial) {
-            yield Ok::<_, Infallible>(Event::default().data(data));
+        let mut last_emitted_ms = None;
+        if buffered.is_empty() {
+            let initial = *rx.borrow_and_update();
+            last_emitted_ms = Some(initial.stream_ms);
+            if let Ok(data) = serde_json::to_string(&LevelsEvent { origin_ms, levels: initial }) {
+                yield Ok::<_, Infallible>(Event::default().data(data));
+            }
+        } else {
+            let mut include_origin = origin_ms;
+            for frame in buffered {
+                last_emitted_ms = Some(frame.stream_ms);
+                if let Ok(data) = serde_json::to_string(&LevelsEvent {
+                    origin_ms: include_origin.take(),
+                    levels: frame,
+                }) {
+                    yield Ok::<_, Infallible>(Event::default().data(data));
+                }
+            }
+            let _ = rx.borrow_and_update();
         }
         loop {
             tokio::select! {
@@ -325,7 +365,14 @@ async fn levels(
                         break;
                     }
                     let current = *rx.borrow_and_update();
-                    if let Ok(data) = serde_json::to_string(&current) {
+                    if last_emitted_ms.is_some_and(|prev| current.stream_ms < prev) {
+                        continue;
+                    }
+                    last_emitted_ms = Some(current.stream_ms);
+                    if let Ok(data) = serde_json::to_string(&LevelsEvent {
+                        origin_ms: None,
+                        levels: current,
+                    }) {
                         yield Ok::<_, Infallible>(Event::default().data(data));
                     }
                 }
@@ -363,7 +410,13 @@ mod tests {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
         let before = radio.tune("Lo-Fi Rain".to_owned(), false, LyricLanguage::English, None);
         let id = radio.station().unwrap().id;
-        let old_stream = stream(State(radio.clone()), Path(id)).await.unwrap();
+        let old_stream = stream(
+            State(radio.clone()),
+            Path(id),
+            Query(ClientQuery::default()),
+        )
+        .await
+        .unwrap();
 
         let after = radio.tune(
             "Dark Ambient".to_owned(),
@@ -375,7 +428,9 @@ mod tests {
 
         assert!(old_bytes.is_empty());
         assert_eq!(
-            stream(State(radio), Path(id)).await.unwrap_err(),
+            stream(State(radio), Path(id), Query(ClientQuery::default()))
+                .await
+                .unwrap_err(),
             StatusCode::NOT_FOUND
         );
         let before = serde_json::to_value(before).unwrap();
@@ -500,7 +555,13 @@ mod tests {
         // Failed / cancelled station returns 404.
         station.set_phase(crate::radio::Phase::Failed);
         station.cancelled.cancel();
-        let err = match levels(State(radio.clone()), Path(id)).await {
+        let err = match levels(
+            State(radio.clone()),
+            Path(id),
+            Query(ClientQuery::default()),
+        )
+        .await
+        {
             Ok(_) => panic!("expected 404 for failed station"),
             Err(status) => status,
         };
@@ -513,7 +574,7 @@ mod tests {
             LyricLanguage::English,
             None,
         );
-        let err = match levels(State(radio), Path(id)).await {
+        let err = match levels(State(radio), Path(id), Query(ClientQuery::default())).await {
             Ok(_) => panic!("expected 404 for retuned station"),
             Err(status) => status,
         };
