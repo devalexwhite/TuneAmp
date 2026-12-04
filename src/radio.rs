@@ -184,6 +184,10 @@ impl Station {
         origins.insert(token.to_owned(), origin_ms);
     }
 
+    pub fn listener_origin(&self, token: &str) -> Option<u64> {
+        self.listener_origins.lock().unwrap().get(token).copied()
+    }
+
     pub fn levels_snapshot(
         &self,
         token: Option<&str>,

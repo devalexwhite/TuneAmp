@@ -333,9 +333,10 @@ async fn levels(
     if station.cancelled.is_cancelled() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let token = sanitize_client_token(query.c.as_deref());
-    let (origin_ms, buffered, mut rx) = station.levels_snapshot(token);
+    let token = sanitize_client_token(query.c.as_deref()).map(str::to_owned);
+    let (origin_ms, buffered, mut rx) = station.levels_snapshot(token.as_deref());
     let stream = async_stream::stream! {
+        let mut origin_sent = origin_ms.is_some();
         let mut last_emitted_ms = None;
         if buffered.is_empty() {
             let initial = *rx.borrow_and_update();
@@ -369,8 +370,17 @@ async fn levels(
                         continue;
                     }
                     last_emitted_ms = Some(current.stream_ms);
+                    let late_origin = if !origin_sent {
+                        let found = token.as_deref().and_then(|key| station.listener_origin(key));
+                        if found.is_some() {
+                            origin_sent = true;
+                        }
+                        found
+                    } else {
+                        None
+                    };
                     if let Ok(data) = serde_json::to_string(&LevelsEvent {
-                        origin_ms: None,
+                        origin_ms: late_origin,
                         levels: current,
                     }) {
                         yield Ok::<_, Infallible>(Event::default().data(data));
@@ -579,5 +589,67 @@ mod tests {
             Err(status) => status,
         };
         assert_eq!(err, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn levels_sse_emits_origin_ms_when_connected_before_stream() {
+        let radio = Arc::new(Radio::new(CancellationToken::new()));
+        radio.tune(
+            "Blade Runner Synthwave".to_owned(),
+            false,
+            LyricLanguage::English,
+            None,
+        );
+        let station = radio.station().unwrap();
+        let id = station.id;
+
+        // Client opens SSE before /api/stream registers origin_ms.
+        let sse_response = levels(
+            State(radio.clone()),
+            Path(id),
+            Query(ClientQuery {
+                c: Some("tok-early".to_owned()),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        let reader = tokio::spawn(to_bytes(sse_response.into_body(), 16 * 1024));
+        tokio::task::yield_now().await;
+
+        // Advance stream_ms, then attach /api/stream with the same token.
+        station.send_levels(audio::AudioLevels {
+            stream_ms: 1500,
+            low: 0.4,
+            mid: 0.3,
+            high: 0.2,
+        });
+        tokio::task::yield_now().await;
+        let _audio_stream = stream(
+            State(radio.clone()),
+            Path(id),
+            Query(ClientQuery {
+                c: Some("tok-early".to_owned()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Next live frame should carry origin_ms = 1500.
+        station.send_levels(audio::AudioLevels {
+            stream_ms: 1550,
+            low: 0.5,
+            mid: 0.4,
+            high: 0.3,
+        });
+        tokio::task::yield_now().await;
+        station.cancelled.cancel();
+
+        let body = reader.await.unwrap().unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains(r#""origin_ms":1500"#),
+            "expected SSE to emit origin_ms=1500 on live frame after stream attached, got:\n{text}"
+        );
     }
 }

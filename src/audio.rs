@@ -586,7 +586,28 @@ mod tests {
 
     #[test]
     fn band_meter_mid_lr4_attenuates_out_of_band_sines() {
-        let frames = SAMPLE_RATE / 10;
+        let frames = SAMPLE_RATE / 5; // 200 ms so biquad settles cleanly at 250 Hz
+        let mut mid_pass_meter = BandMeter::default();
+        let mid_pass = mid_pass_meter.analyze_pcm(&sine_pcm(700.0, 0.5, frames));
+
+        // LR4 crossover at 250 Hz and 2000 Hz is -6 dB (amplitude 0.5), which
+        // drops the 42 dB meter by 6/42 ≈ 0.143 (vs 3/42 ≈ 0.071 for LR2/Butterworth2).
+        let mut low_edge_meter = BandMeter::default();
+        let low_edge = low_edge_meter.analyze_pcm(&sine_pcm(250.0, 0.5, frames));
+        let low_drop = mid_pass.mid - low_edge.mid;
+        assert!(
+            low_drop > 0.11 && low_drop < 0.18,
+            "expected LR4 -6 dB drop (~0.143) at 250 Hz crossover, got drop={low_drop:.4} ({low_edge:?} vs {mid_pass:?})"
+        );
+
+        let mut high_edge_meter = BandMeter::default();
+        let high_edge = high_edge_meter.analyze_pcm(&sine_pcm(2000.0, 0.5, frames));
+        let high_drop = mid_pass.mid - high_edge.mid;
+        assert!(
+            high_drop > 0.11 && high_drop < 0.18,
+            "expected LR4 -6 dB drop (~0.143) at 2000 Hz crossover, got drop={high_drop:.4} ({high_edge:?} vs {mid_pass:?})"
+        );
+
         let mut low_meter = BandMeter::default();
         let low = low_meter.analyze_pcm(&sine_pcm(100.0, 0.5, frames));
         assert!(
