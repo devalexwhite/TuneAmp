@@ -119,6 +119,42 @@ _DANGLING_END_RE = re.compile(
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _KANA_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_SPECIAL_TOKEN_RE = re.compile(r"<\|[^|]*\|>")
+
+
+def _sanitize_user_text(text: str | None, tokenizer=None) -> str:
+    """Strip reserved chat/control special tokens from user-supplied prompt or theme text."""
+    if not text:
+        return ""
+    cleaned = _SPECIAL_TOKEN_RE.sub(" ", str(text))
+    if tokenizer is not None:
+        for tok in getattr(tokenizer, "all_special_tokens", ()) or ():
+            if tok and tok in cleaned:
+                cleaned = cleaned.replace(tok, " ")
+    return " ".join(cleaned.split())
+
+
+def _build_lyric_messages(
+    prompt: str, theme: str | None, language: str = "english", tokenizer=None
+) -> list[dict[str, str]]:
+    lang = _normalize_language(language)
+    lang_cfg = _LANGUAGE_CONFIG[lang]
+    safe_prompt = _sanitize_user_text(prompt, tokenizer=tokenizer)
+    safe_theme = _sanitize_user_text(theme, tokenizer=tokenizer)
+    user_prompt = f"{lang_cfg['user_prefix']}: {safe_prompt}"
+    if safe_theme:
+        user_prompt += f"\n{lang_cfg['theme_prefix']}: {safe_theme}"
+    if lang_cfg["user_suffix"]:
+        user_prompt += lang_cfg["user_suffix"]
+    return [
+        {
+            "role": "system",
+            "content": lang_cfg["system_instruction"],
+        },
+        *lang_cfg["few_shot"],
+        {"role": "user", "content": user_prompt},
+    ]
 
 
 def _normalize_language(language: str | None) -> str:
@@ -163,18 +199,25 @@ def _clean_lyrics(raw: str, truncated: bool = False, language: str = "english") 
         if current_lines and not (len(sections) >= 2 and len(current_lines) < 2):
             sections.append((current_tag, current_lines))
 
-    # Keep at most 2-3 concise sections so they fit cleanly in a 48s track
-    sections = sections[:3]
-    out = []
+    # Keep only the first [verse] and [chorus] sections so extra off-format sections
+    # (such as [bridge]/[outro]) are discarded and lyrics fit cleanly in a 48s track.
+    kept = []
+    seen_tags = set()
     for tag, lines in sections:
+        if tag in ("[verse]", "[chorus]") and tag not in seen_tags:
+            kept.append((tag, lines))
+            seen_tags.add(tag)
+
+    out = []
+    for tag, lines in kept:
         out.append(tag)
         out.extend(lines[:4])
         out.append("")
     return "\n".join(out).strip()
 
 
-def _has_verse_and_chorus(lyrics: str) -> bool:
-    section_lines: dict[str, int] = {}
+def _parse_sections(lyrics: str) -> dict[str, list[str]]:
+    section_lines: dict[str, list[str]] = {}
     current = None
     for raw_line in lyrics.splitlines():
         line = raw_line.strip()
@@ -182,19 +225,45 @@ def _has_verse_and_chorus(lyrics: str) -> bool:
             continue
         if line.startswith("[") and line.endswith("]"):
             current = line.lower()
-            section_lines.setdefault(current, 0)
+            section_lines.setdefault(current, [])
         elif current is not None:
-            section_lines[current] = section_lines.get(current, 0) + 1
-    return section_lines.get("[verse]", 0) >= 1 and section_lines.get("[chorus]", 0) >= 1
+            section_lines[current].append(line)
+    return section_lines
+
+
+def _has_verse_and_chorus(lyrics: str) -> bool:
+    section_lines = _parse_sections(lyrics)
+    return len(section_lines.get("[verse]", [])) >= 1 and len(section_lines.get("[chorus]", [])) >= 1
+
+
+def _section_matches_language(lines: list[str], language: str) -> bool:
+    if not lines:
+        return False
+    normalized_lines = [unicodedata.normalize("NFKC", line) for line in lines]
+    joined = "\n".join(normalized_lines)
+    if language == "chinese":
+        if len(_CJK_RE.findall(joined)) < 4 or _KANA_RE.search(joined):
+            return False
+        return all(len(_LATIN_WORD_RE.findall(line)) < 2 for line in normalized_lines)
+    if language == "japanese":
+        if len(_KANA_RE.findall(joined)) < 2:
+            return False
+        return all(len(_LATIN_WORD_RE.findall(line)) < 2 for line in normalized_lines)
+    # English: reject CJK/Kana and require Latin words
+    if _CJK_RE.search(joined) or _KANA_RE.search(joined):
+        return False
+    return len(_LATIN_WORD_RE.findall(joined)) >= 2
 
 
 def _matches_language(lyrics: str, language: str) -> bool:
-    normalized = unicodedata.normalize("NFKC", lyrics)
-    if language == "chinese":
-        return len(_CJK_RE.findall(normalized)) >= 8 and not _KANA_RE.search(normalized)
-    if language == "japanese":
-        return len(_KANA_RE.findall(normalized)) >= 4
-    return True
+    sections = _parse_sections(lyrics)
+    verse = sections.get("[verse]", [])
+    chorus = sections.get("[chorus]", [])
+    if not verse or not chorus:
+        return False
+    return _section_matches_language(verse, language) and _section_matches_language(
+        chorus, language
+    )
 
 
 def _fallback_lyrics(prompt: str, theme: str | None, language: str = "english") -> str:
@@ -294,19 +363,9 @@ class LyricGenerator:
         prev_threads = torch.get_num_threads()
         torch.set_num_threads(8)
         try:
-            user_prompt = f"{lang_cfg['user_prefix']}: {prompt}"
-            if theme:
-                user_prompt += f"\n{lang_cfg['theme_prefix']}: {theme}"
-            if lang_cfg["user_suffix"]:
-                user_prompt += lang_cfg["user_suffix"]
-            messages = [
-                {
-                    "role": "system",
-                    "content": lang_cfg["system_instruction"],
-                },
-                *lang_cfg["few_shot"],
-                {"role": "user", "content": user_prompt},
-            ]
+            messages = _build_lyric_messages(
+                prompt, theme, lang, tokenizer=self._tokenizer
+            )
             text = self._tokenizer.apply_chat_template(
                 messages, tokenize=False, add_generation_prompt=True
             )
