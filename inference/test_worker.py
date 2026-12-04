@@ -178,6 +178,27 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn("[bridge]", cleaned)
         self.assertNotIn("Bridge line", cleaned)
 
+    def test_unrecognized_bracketed_heading_and_wrong_language_body_are_dropped_and_rejected(self):
+        raw = (
+            "[verse]\n"
+            "雨のネオンが静かに揺れて\n"
+            "遠いノイズが夜を包む\n\n"
+            "[chorus]\n"
+            "今夜の周波数を離さないで\n"
+            "響くエコーが風に溶ける\n\n"
+            "[Hook]\n"
+            "Hold the frequency tonight\n"
+            "Let the echo carry through"
+        )
+        cleaned = worker._clean_lyrics(raw, language="japanese")
+        self.assertIn("[verse]", cleaned)
+        self.assertIn("[chorus]", cleaned)
+        self.assertNotIn("[Hook]", cleaned)
+        self.assertNotIn("Hold the frequency", cleaned)
+        self.assertTrue(worker._matches_language(cleaned, "japanese"))
+        # If an unrecognized heading is passed directly to _matches_language, it is also rejected
+        self.assertFalse(worker._matches_language(raw, "japanese"))
+
     def test_neutralizes_qwen_special_tokens_in_genre_and_theme(self):
         class FakeTokenizer:
             all_special_tokens = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]

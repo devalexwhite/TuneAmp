@@ -121,6 +121,7 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _KANA_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^|]*\|>")
+_BRACKETED_HEADING_RE = re.compile(r"^\s*[\[【(（][^\[\]【】()（）]{1,32}[\]】)）]\s*[:：]?\s*$")
 
 
 def _sanitize_user_text(text: str | None, tokenizer=None) -> str:
@@ -181,6 +182,12 @@ def _clean_lyrics(raw: str, truncated: bool = False, language: str = "english") 
             raw_tag = match.group(1).lower()
             mapped_tag = _SECTION_TAG_MAP.get(raw_tag, raw_tag)
             current_tag = f"[{mapped_tag}]"
+            current_lines = []
+            continue
+        if _BRACKETED_HEADING_RE.match(line):
+            if current_tag and current_lines:
+                sections.append((current_tag, current_lines))
+            current_tag = "[other]"
             current_lines = []
             continue
         # Strip leading markdown bullets without stripping CJK text or punctuation
@@ -257,6 +264,8 @@ def _section_matches_language(lines: list[str], language: str) -> bool:
 
 def _matches_language(lyrics: str, language: str) -> bool:
     sections = _parse_sections(lyrics)
+    if set(sections.keys()) != {"[verse]", "[chorus]"}:
+        return False
     verse = sections.get("[verse]", [])
     chorus = sections.get("[chorus]", [])
     if not verse or not chorus:
