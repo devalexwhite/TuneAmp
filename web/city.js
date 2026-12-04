@@ -1,11 +1,12 @@
 import * as THREE from "/vendor/three.module.min.js";
+import {
+    CELL_SIZE, CROSSWALK_CENTER, CROSSWALK_HALF, HALF_ROAD, ROAD_W, STOP_LINE,
+    TRAFFIC_LENGTH, TRAFFIC_WIDTH, createTraffic, modulo, signalTime, vehicleSignal,
+} from "./city-traffic.mjs";
 
 const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
 const HORIZON_COLOR = "#253e50";
-const CELL_SIZE = 144;
-const ROAD_W = 18;
 const BAY_WIDTH = 18;
-const HALF_ROAD = ROAD_W * 0.5;
 const SIDEWALK_HEIGHT = 0.22;
 
 function mulberry32(seed) {
@@ -375,31 +376,6 @@ function createIntersectionTextures() {
     const bCtx = bumpCanvas.getContext("2d");
 
     paintRealisticAsphaltBase(dCtx, rCtx, bCtx, w, h, 9137);
-
-    // Zebra crosswalks on all 4 sides of the intersection
-    const stripeW = 20;
-    const stripeGap = 18;
-    const stripeLen = 58;
-    const margin = 44;
-
-    dCtx.fillStyle = "rgba(182, 193, 190, 0.33)";
-    // North & South crosswalks
-    for (let x = margin; x < w - margin - stripeW; x += stripeW + stripeGap) {
-        dCtx.fillRect(x, 14, stripeW, stripeLen);
-        dCtx.fillRect(x, h - 14 - stripeLen, stripeW, stripeLen);
-    }
-    // West & East crosswalks
-    for (let y = margin; y < h - margin - stripeW; y += stripeW + stripeGap) {
-        dCtx.fillRect(14, y, stripeLen, stripeW);
-        dCtx.fillRect(w - 14 - stripeLen, y, stripeLen, stripeW);
-    }
-
-    // Stop bars
-    dCtx.fillStyle = "rgba(178, 190, 192, 0.24)";
-    dCtx.fillRect(w * 0.5, 4, w * 0.44, 6);
-    dCtx.fillRect(w * 0.06, h - 10, w * 0.44, 6);
-    dCtx.fillRect(4, h * 0.06, 6, h * 0.44);
-    dCtx.fillRect(w - 10, h * 0.5, 6, h * 0.44);
 
     // Center manhole cover
     drawManholeCover(dCtx, rCtx, bCtx, w * 0.5, h * 0.5, 16);
@@ -1262,6 +1238,177 @@ function createCityPasses(renderer, camera, scene, roads, reflectionExtras) {
     };
 }
 
+function createJunctionSignals(addBatch, capacity, steel, time, traffic) {
+    const signalZ = 10.1;
+    const poleX = -10.12;
+    const armHeight = 8.1;
+    const frame = [
+        modelBox(0.78, 0.26, 0.78, poleX, 0.35, signalZ),
+        modelBox(0.33, armHeight, 0.34, poleX, 4.34, signalZ),
+        modelBox(12.55, 0.33, 0.35, -4.05, armHeight, signalZ),
+        modelBox(12.5, 0.12, 0.13, -4.09, armHeight + 0.37, signalZ),
+        modelBox(3.5, 0.16, 0.22, 0, 0, 0).rotateZ(0.64).translate(-8.65, 7.08, signalZ),
+        modelBox(0.48, 0.70, 0.46, poleX, 1.17, signalZ),
+    ];
+    for (let x = -9; x <= 2; x += 2.6) {
+        frame.push(modelBox(0.09, 0.36, 0.13, x, armHeight + 0.20, signalZ));
+    }
+    const lenses = [[], [], []];
+    for (const x of [-2.57, 1.10]) {
+        frame.push(modelBox(0.17, 0.54, 0.20, x, armHeight - 0.24, signalZ));
+        frame.push(modelBox(0.91, 2.10, 0.42, x, 6.68, signalZ));
+        for (let aspect = 0; aspect < lenses.length; aspect++) {
+            const y = 7.32 - aspect * 0.64;
+            frame.push(new THREE.CylinderGeometry(0.38, 0.36, 0.35, 10, 1, true)
+                .rotateX(Math.PI * 0.5).translate(x, y, signalZ + 0.32));
+            lenses[aspect].push(new THREE.SphereGeometry(0.300, 10, 6)
+                .scale(1, 1, 0.26).translate(x, y, signalZ + 0.477));
+        }
+    }
+
+    const railOuter = CROSSWALK_CENTER + CROSSWALK_HALF;
+    const railInner = CROSSWALK_CENTER - CROSSWALK_HALF;
+    const lights = [];
+    const displays = [];
+    for (let side = -1; side <= 1; side += 2) {
+        const x = side * 9.43;
+        const z = railOuter + 0.33;
+        frame.push(modelBox(0.43, 0.17, 0.49, x, 0.30, z));
+        frame.push(modelBox(0.16, 2.23, 0.16, x, 1.39, z));
+        frame.push(modelBox(0.49, 0.45, 0.26, x, 2.45, z));
+        lights.push(modelBox(0.36, 0.08, 0.02, x, 2.45, z + 0.14));
+        lights.push(modelBox(0.10, 0.052, 3.27, side * 8.92, 0.20, CROSSWALK_CENTER));
+        displays.push(new THREE.PlaneGeometry(2.65, 0.68)
+            .rotateY(side * -0.21).translate(side * 7.72, 1.47, railOuter + 0.09));
+    }
+    // Segmented inlaid rails frame the paint without replacing its wet asphalt.
+    for (let x = -8; x <= 8; x += 2) {
+        lights.push(modelBox(1.66, 0.052, 0.067, x, 0.066, railOuter - 0.05));
+        lights.push(modelBox(1.05, 0.047, 0.052, x, 0.066, railInner + 0.05));
+    }
+
+    const displayCanvas = document.createElement("canvas");
+    displayCanvas.width = 256;
+    displayCanvas.height = 128;
+    const ctx = displayCanvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "bold 37px monospace";
+    ctx.fillText("WALK", 128, 32);
+    ctx.fillText("WAIT", 128, 96);
+    const glyphs = new THREE.CanvasTexture(displayCanvas);
+    glyphs.minFilter = THREE.LinearFilter;
+
+    function projectionMaterial(sign) {
+        return new THREE.ShaderMaterial({
+            uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog), glyphs: { value: glyphs }, time },
+            fog: true, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+            vertexShader: `
+                varying vec2 field;
+                varying vec3 ink;
+                #include <fog_pars_vertex>
+                void main() {
+                    field = uv;
+                    ink = instanceColor;
+                    vec4 mvPosition = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+                    gl_Position = projectionMatrix * mvPosition;
+                    #include <fog_vertex>
+                }
+            `,
+            fragmentShader: `
+                uniform sampler2D glyphs;
+                uniform float time;
+                varying vec2 field;
+                varying vec3 ink;
+                #include <fog_pars_fragment>
+                void main() {
+                    float walk = step(ink.r, ink.g);
+                    float scan = 0.61 + 0.39 * cos(field.y * 73.0 - time * 4.1);
+                    scan = mix(scan, 0.69, smoothstep(0.017, 0.095, fwidth(field.y)));
+                    float fade = smoothstep(0.0, 0.09, field.x) * (1.0 - smoothstep(0.91, 1.0, field.x));
+                    ${sign ? `
+                        vec2 face = vec2(gl_FrontFacing ? field.x : 1.0 - field.x, (field.y + walk) * 0.5);
+                        float lettering = texture2D(glyphs, face).a;
+                        float edge = 1.0 - smoothstep(0.019, 0.049, min(field.y, 1.0 - field.y));
+                        float alpha = fade * (lettering * (0.55 + 0.37 * scan) + edge * 0.34 + scan * 0.105);
+                    ` : `
+                        float edge = 1.0 - smoothstep(0.025, 0.16, field.y);
+                        float sweep = 0.72 + 0.28 * sin(field.x * 42.0 - time * 2.7);
+                        float alpha = fade * sweep * (edge * 0.20 + scan * 0.18) * mix(1.0, 0.29, walk);
+                    `}
+                    gl_FragColor = vec4(ink, alpha);
+                    #include <fog_fragment>
+                    #include <tonemapping_fragment>
+                    #include <colorspace_fragment>
+                }
+            `,
+        });
+    }
+
+    const emissive = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const chassis = addBatch(joinModelParts(frame), steel, capacity);
+    const aspects = lenses.map(parts => addBatch(joinModelParts(parts), emissive, capacity, true));
+    const rails = addBatch(joinModelParts(lights), emissive, capacity, true);
+    const signs = addBatch(joinModelParts(displays), projectionMaterial(true), capacity, true);
+    const barrier = addBatch(new THREE.PlaneGeometry(17.65, 0.77).translate(0, 0.54, railOuter - 0.06),
+        projectionMaterial(false), capacity, true);
+    const batches = [chassis, ...aspects, rails, signs, barrier];
+    const lit = [new THREE.Color(3.75, 0.065, 0.115), new THREE.Color(3.3, 1.18, 0.09),
+        new THREE.Color(0.08, 2.55, 0.84)];
+    const dim = lit.map(color => color.clone().multiplyScalar(0.014));
+    const walkColor = new THREE.Color(0.068, 1.34, 1.10);
+    const waitColor = new THREE.Color(1.62, 0.15, 0.185);
+    const originsX = new Int32Array(capacity);
+    const originsZ = new Int32Array(capacity);
+    const states = new Int8Array(capacity);
+    const transform = new THREE.Object3D();
+    let count = 0;
+
+    return {
+        reset() { count = 0; },
+        add(gx, gz) {
+            transform.position.set(gx * CELL_SIZE, 0, gz * CELL_SIZE);
+            for (let side = 0; side < 4; side++) {
+                transform.rotation.y = side * Math.PI * 0.5;
+                transform.updateMatrix();
+                for (let i = 0; i < batches.length; i++) batches[i].setMatrixAt(count, transform.matrix);
+                originsX[count] = gx;
+                originsZ[count] = gz;
+                states[count++] = -1;
+            }
+        },
+        finish() {
+            for (let i = 0; i < batches.length; i++) {
+                batches[i].count = count;
+                batches[i].instanceMatrix.needsUpdate = true;
+            }
+        },
+        update(elapsed) {
+            let changed = false;
+            for (let i = 0; i < count; i++) {
+                const gx = originsX[i];
+                const gz = originsZ[i];
+                const axis = i & 1;
+                const aspect = vehicleSignal(signalTime(elapsed, gx, gz, axis));
+                const walk = traffic.canWalk(elapsed, gx, gz, axis);
+                const state = aspect + 3 * Number(walk);
+                if (states[i] === state) continue;
+                states[i] = state;
+                changed = true;
+                for (let j = 0; j < aspects.length; j++) aspects[j].setColorAt(i, aspect === j ? lit[j] : dim[j]);
+                const ink = walk ? walkColor : waitColor;
+                rails.setColorAt(i, ink);
+                signs.setColorAt(i, ink);
+                barrier.setColorAt(i, ink);
+            }
+            if (changed) {
+                for (let i = 1; i < batches.length; i++) batches[i].instanceColor.needsUpdate = true;
+            }
+        },
+    };
+}
+
 function createWetRoad(textures, mirror, mirrorMatrix, time, paving = false) {
     const material = new THREE.ShaderMaterial({
         uniforms: {
@@ -1305,6 +1452,18 @@ function createWetRoad(textures, mirror, mirrorMatrix, time, paving = false) {
             varying vec2 roadUv;
             #include <fog_pars_fragment>
 
+            vec2 marking(vec2 local) {
+                vec2 aa = min(max(fwidth(local) * 0.65, vec2(0.018)), vec2(0.42));
+                vec2 cell = abs(local);
+                vec2 stripes = 1.0 - smoothstep(vec2(0.37) - aa, vec2(0.37) + aa, abs(mod(local + 0.71, 1.42) - 0.71));
+                vec2 ends = 1.0 - smoothstep(vec2(${HALF_ROAD - 0.35}) - aa, vec2(${HALF_ROAD - 0.35}) + aa, cell);
+                vec2 crossing = 1.0 - smoothstep(vec2(${CROSSWALK_HALF - 0.20}) - aa, vec2(${CROSSWALK_HALF - 0.20}) + aa,
+                    abs(cell - ${CROSSWALK_CENTER}));
+                vec2 stop = 1.0 - smoothstep(vec2(0.14) - aa, vec2(0.14) + aa, abs(cell - ${STOP_LINE}));
+                float lane = step(0.0, local.x * local.y);
+                vec2 stopLane = ends * smoothstep(vec2(0.22), vec2(0.42), cell);
+                return vec2(dot(stripes * ends, crossing.yx), dot(stopLane * vec2(1.0 - lane, lane), stop.yx));
+            }
             float hash(vec2 p) {
                 vec3 p3 = fract(vec3(p.xyx) * 0.1031);
                 p3 += dot(p3, p3.yzx + 33.33);
@@ -1334,9 +1493,11 @@ function createWetRoad(textures, mirror, mirrorMatrix, time, paving = false) {
                 float fresnel = 0.21 + 0.51 * pow(1.0 - angle, 3.0);
                 float fragmentGloss = clamp(0.24 + puddle * 0.68 - broken * 0.16 - micro * 0.35, 0.04, 1.0);
                 vec3 diffuse = stone * (0.63 + grit * 0.57 + paving * 0.38);
-                float zebra = (1.0 - smoothstep(0.64, 0.69, abs(mod(p.y + 40.7, 144.0) - 0.69)))
-                    * step(0.32, fract(p.x * 0.86)) * (1.0 - smoothstep(7.8, 8.2, abs(p.x)));
-                diffuse += vec3(0.030, 0.032, 0.028) * zebra * smoothstep(0.37, 0.54, grit) * (1.0 - paving);
+                vec2 local = mod(p + ${CELL_SIZE * 0.5}.0, ${CELL_SIZE}.0) - ${CELL_SIZE * 0.5}.0;
+                vec2 marks = marking(local);
+                float paint = max(marks.x, marks.y * 0.83) * mix(0.58, 0.84, smoothstep(0.32, 0.61, grit)) * (1.0 - paving);
+                diffuse = mix(diffuse, vec3(0.205, 0.218, 0.205) * (0.64 + grit * 0.47), paint);
+                fragmentGloss *= 1.0 - paint * 0.22;
                 float sheet = dot(reflected, vec3(0.20, 0.34, 0.11)) * 0.061;
                 diffuse += sheet * micro * vec3(0.81, 0.92, 1.0);
                 float chip = step(0.986, hash(floor(p * 13.0))) * smoothstep(0.0, 0.22, angle);
@@ -2005,7 +2166,6 @@ function initCity() {
         pavingMat, (GRID_FORWARD + GRID_BEHIND + 1) * 2);
     roads.push(pavement);
 
-    // --- 2. Intersection Traffic Signals / Street Lamps ---
     const darkMetalMat = new THREE.MeshStandardMaterial({
         color: 0x131d23,
         roughness: 0.42,
@@ -2126,15 +2286,16 @@ function initCity() {
     const westBays = [4, 5, 3, 2, 4, 5, 0];
 
     // --- Pedestrians and traffic on the avenue, neighboring roads and cross-streets ---
-    const LANE_SPAN = CELL_SIZE * 4;
-    const CROSS_LANE_SPAN = CELL_SIZE * 3;
-    const TRAFFIC_BEHIND = 52;
+    const AIR_LANE_SPAN = CELL_SIZE * 4;
+    const AIR_CROSS_LANE_SPAN = CELL_SIZE * 3;
     const CROSS_ROAD_COUNT = 5;
     const actorRand = mulberry32(2714);
+    const traffic = createTraffic(mulberry32(2714));
+    const junctionSignals = createJunctionSignals(addDynamicBatch, CELL_COUNT * 4, darkMetalMat, weatherTime, traffic);
 
-    function populateLane(actors, axis, road, lateral, speed, count) {
+    function populateAirLane(actors, axis, road, lateral, speed, count) {
         const yaw = axis === 0 ? (speed > 0 ? 0 : Math.PI) : Math.sign(speed) * Math.PI * 0.5;
-        const span = axis === 0 ? LANE_SPAN : CROSS_LANE_SPAN;
+        const span = axis === 0 ? AIR_LANE_SPAN : AIR_CROSS_LANE_SPAN;
         const spacing = span / count;
         const offset = actorRand() * spacing;
         for (let i = 0; i < count; i++) {
@@ -2152,32 +2313,17 @@ function initCity() {
         }
     }
 
-    const pedData = [];
-    const groundCarData = [];
+    const pedData = traffic.pedestrians;
+    const groundCarData = traffic.cars;
     const spinnerData = [];
-    const parkedData = [];
-    for (let i = 0; i < 4; i++) {
-        parkedData.push({
-            axis: 0, road: 0, lateral: 6.12, along: -51 - i * CELL_SIZE, speed: 0,
-            yaw: -0.56, headingX: Math.sin(-0.56), headingZ: Math.cos(-0.56), phase: i * 2.35, parked: true,
-        });
-    }
-    groundCarData.push(...parkedData);
     for (const side of [-1, 1]) {
-        populateLane(pedData, 0, 0, side * 10.18, 1.45, 21);
-        populateLane(pedData, 0, 0, side * 11.60, -1.29, 22);
-        populateLane(groundCarData, 0, 0, side * 2.24, side * 10.5, 8);
-        populateLane(spinnerData, 0, 0, side * 4.7, -side * 30, 5);
-        populateLane(spinnerData, 0, 0, side * 7.5, side * 37, 4);
+        populateAirLane(spinnerData, 0, 0, side * 4.7, -side * 30, 5);
+        populateAirLane(spinnerData, 0, 0, side * 7.5, side * 37, 4);
         for (const road of [-1, 1]) {
-            populateLane(pedData, 0, road, side * 11.0, side * 1.2, 7);
-            populateLane(groundCarData, 0, road, side * 5.1, side * 16, 5);
-            populateLane(spinnerData, 0, road, side * 5.9, -side * 38, 4);
+            populateAirLane(spinnerData, 0, road, side * 5.9, -side * 38, 4);
         }
         for (let road = 0; road > -CROSS_ROAD_COUNT; road--) {
-            populateLane(pedData, 1, road, side * 10.7, side * 1.3, 6);
-            populateLane(groundCarData, 1, road, side * 4.5, side * 16, 4);
-            populateLane(spinnerData, 1, road, side * 6.0, side * 43, 3);
+            populateAirLane(spinnerData, 1, road, side * 6.0, side * 43, 3);
         }
     }
 
@@ -2211,6 +2357,8 @@ function initCity() {
     const coatColors = [0x6a564b, 0x384c58, 0x583e3b, 0x514c44, 0x3e534e];
     const skinColors = [0xc38e77, 0x8c624e, 0xd4a98d, 0x634535];
     for (const p of pedData) {
+        p.stride = p.phase;
+        p.walkBlend = 0;
         p.umbrella = new THREE.Color(umbrellaColors[Math.floor(actorRand() * umbrellaColors.length)]);
         p.coat = new THREE.Color(coatColors[Math.floor(actorRand() * coatColors.length)]);
         p.skin = new THREE.Color(skinColors[Math.floor(actorRand() * skinColors.length)]);
@@ -2235,20 +2383,21 @@ function initCity() {
     const spinnerHeadMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.5, 2.28, 3.08) });
     const tailMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.2, 0.10, 0.14) });
 
-    function createVehicleBatches(geometry, count, headMat) {
+    function createVehicleBatches(geometry, count, headMat, roadVehicle = false) {
         const parts = [
             addDynamicBatch(geometry.armor, paintMat, count, true),
             addDynamicBatch(geometry.hardware, hardwareMat, count),
             addDynamicBatch(geometry.intakes, trimMat, count),
             addDynamicBatch(geometry.glass, glassMat, count),
             addDynamicBatch(geometry.heads, headMat, count),
-            addDynamicBatch(geometry.tails, tailMat, count),
+            addDynamicBatch(geometry.tails, roadVehicle ? roadTailMat : tailMat, count, roadVehicle),
         ];
         if (geometry.markings) parts.push(addDynamicBatch(geometry.markings, createSpinnerMarkings(), count));
         return parts;
     }
 
-    const carBatches = createVehicleBatches(createVehicleModel(false), groundCarData.length, carHeadMat);
+    const roadTailMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const carBatches = createVehicleBatches(createVehicleModel(false), groundCarData.length, carHeadMat, true);
     const spinnerBatches = createVehicleBatches(createVehicleModel(true), spinnerData.length, spinnerHeadMat);
     const paintColors = [0x486778, 0x9a6f43, 0x74474b, 0x658078, 0x6c7787, 0x34424b];
     for (const car of groundCarData) car.paint = new THREE.Color(car.parked ? 0x334e75
@@ -2454,6 +2603,7 @@ function initCity() {
         let towerIdx = 0;
         let deckIdx = 0;
         facades.reset();
+        junctionSignals.reset();
 
         for (let dz = -GRID_FORWARD; dz <= GRID_BEHIND; dz++) {
             for (let gx = -GRID_SIDE_RADIUS; gx <= GRID_SIDE_RADIUS; gx++) {
@@ -2467,6 +2617,7 @@ function initCity() {
                 dummy.scale.set(1, 1, 1);
                 dummy.updateMatrix();
                 intersections.setMatrixAt(cellIdx, dummy.matrix);
+                junctionSignals.add(gx, gz);
 
                 // North-South road segment extending +Z from (ix, iz)
                 dummy.position.set(ix, 0.0, iz + CELL_SIZE * 0.5);
@@ -2633,6 +2784,7 @@ function initCity() {
             }
         }
         facades.finish();
+        junctionSignals.finish();
         for (let i = 0; i < props.length; i++) finishBatch(props[i], propIdx);
         finishBatch(steam, steamIdx);
         finishBatch(lightPools, poolIdx);
@@ -2690,19 +2842,29 @@ function initCity() {
     let actorX = 0;
     let actorZ = 0;
 
-    // Actors wrap behind the camera or on the far side of the fog. Cross-street
-    // traffic also recycles its road once that street is well behind the camera.
-    function advanceLane(actor, dt) {
+    function advanceAirLane(actor, dt) {
         actor.along += actor.speed * dt;
         if (actor.axis === 0) {
-            actor.along = wrapAround(actor.along, cameraZ + TRAFFIC_BEHIND - LANE_SPAN * 0.5, LANE_SPAN * 0.5);
+            actor.along = wrapAround(actor.along, cameraZ + 52 - AIR_LANE_SPAN * 0.5, AIR_LANE_SPAN * 0.5);
             actorX = actor.road + actor.lateral;
             actorZ = actor.along;
         } else {
-            actor.along = wrapAround(actor.along, 0, CROSS_LANE_SPAN * 0.5);
+            actor.along = wrapAround(actor.along, 0, AIR_CROSS_LANE_SPAN * 0.5);
             actor.road = wrapAround(actor.road, cameraZ + 122 - crossRoadHalfSpan, crossRoadHalfSpan);
             actorX = actor.along;
             actorZ = actor.road + actor.lateral;
+        }
+    }
+
+    function locateGroundActor(actor) {
+        const road = actor.road * CELL_SIZE;
+        const behind = cameraZ + 97;
+        if (actor.axis === 0) {
+            actorX = road + actor.lateral;
+            actorZ = behind - modulo(behind - actor.along, TRAFFIC_LENGTH);
+        } else {
+            actorX = wrapAround(actor.along, 0, TRAFFIC_WIDTH * 0.5);
+            actorZ = behind - modulo(behind - road, TRAFFIC_LENGTH) + actor.lateral;
         }
     }
 
@@ -2728,11 +2890,13 @@ function initCity() {
         let count = 0;
         for (let i = 0; i < pedData.length; i++) {
             const p = pedData[i];
-            advanceLane(p, dt);
+            locateGroundActor(p);
+            p.stride += p.travel * 2.8;
+            p.walkBlend += (Math.min(1, p.speed / p.cruise) - p.walkBlend) * Math.min(1, dt * 10);
             if (!actorInView(actorX, actorZ)) continue;
 
-            const stride = elapsed * (3.3 + Math.abs(p.speed) * 0.9) + p.phase;
-            const bob = Math.abs(Math.sin(stride)) * 0.061;
+            const stride = p.stride;
+            const bob = Math.abs(Math.sin(stride)) * 0.061 * p.walkBlend;
             const sidewalk = Math.abs(wrapAround(p.along, 0, CELL_SIZE * 0.5));
             const curbRamp = THREE.MathUtils.smoothstep(sidewalk, ROAD_W * 0.5 - 1.55, ROAD_W * 0.5 + 1.1);
             const ground = curbRamp * SIDEWALK_HEIGHT + bob;
@@ -2742,7 +2906,7 @@ function initCity() {
             pedCoats.setColorAt(count, p.coat);
             pedSkin.setColorAt(count, p.skin);
 
-            const swing = Math.sin(stride) * 0.32;
+            const swing = Math.sin(stride) * 0.32 * p.walkBlend;
             placeActor(actorX - p.headingZ * 0.14, ground + 0.67, actorZ + p.headingX * 0.14, p.yaw, swing);
             pedLegs.setMatrixAt(count * 2, dummy.matrix);
             placeActor(actorX + p.headingZ * 0.14, ground + 0.67, actorZ - p.headingX * 0.14, p.yaw, -swing);
@@ -2768,7 +2932,8 @@ function initCity() {
         let count = 0;
         for (let i = 0; i < actors.length; i++) {
             const vehicle = actors[i];
-            advanceLane(vehicle, dt);
+            if (airborne) advanceAirLane(vehicle, dt);
+            else locateGroundActor(vehicle);
             if (!actorInView(actorX, actorZ)) continue;
 
             const weave = airborne ? Math.sin(elapsed * 0.56 + vehicle.phase) : 0;
@@ -2787,6 +2952,8 @@ function initCity() {
             batches[0].setColorAt(count, vehicle.paint);
 
             if (!airborne) {
+                const brake = vehicle.parked ? 0.30 : 1 - Math.min(1, vehicle.speed / 5.4);
+                batches[5].setColorAt(count, tmpColor.setRGB(1.54 + brake * 1.32, 0.045 + brake * 0.045, 0.095));
                 dummy.rotation.set(0, yaw, 0);
                 dummy.position.set(x + vehicle.headingX * 6.4, 0.046, z + vehicle.headingZ * 6.4);
                 dummy.scale.set(5.8, 1, 11.2);
@@ -2884,6 +3051,8 @@ function initCity() {
         beacons.instanceMatrix.needsUpdate = true;
         if (beacons.instanceColor) beacons.instanceColor.needsUpdate = true;
 
+        traffic.step(elapsed, dt);
+        junctionSignals.update(elapsed);
         updatePedestrians(dt);
         updateVehicles(dt, groundCarData, carBatches, false);
         updateVehicles(dt, spinnerData, spinnerBatches, true);

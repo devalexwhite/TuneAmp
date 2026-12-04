@@ -359,7 +359,11 @@ async fn session_survives_restart_but_not_tampering_expiry_or_password_changes()
 #[tokio::test]
 async fn city_3d_assets_require_auth_for_public_peers_and_serve_for_trusted() {
     let app = app(Some(PASSWORD));
-    for path in ["/city.js", "/vendor/three.module.min.js"] {
+    for path in [
+        "/city.js",
+        "/city-traffic.mjs",
+        "/vendor/three.module.min.js",
+    ] {
         let trusted = send(
             &app,
             request("127.0.0.1:1234", Method::GET, path),
@@ -389,7 +393,11 @@ async fn city_3d_assets_require_auth_for_public_peers_and_serve_for_trusted() {
     assert_eq!(login.status(), StatusCode::OK);
     let cookie = session_cookie(&login).split(';').next().unwrap();
 
-    for path in ["/city.js", "/vendor/three.module.min.js"] {
+    for path in [
+        "/city.js",
+        "/city-traffic.mjs",
+        "/vendor/three.module.min.js",
+    ] {
         let authed = send(
             &app,
             request(PUBLIC, Method::GET, path).header(header::COOKIE, cookie),
