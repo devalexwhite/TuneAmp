@@ -1436,6 +1436,35 @@ function initCity() {
     const signalColors = [0xff3b3b, 0xffb347, 0x4ef2d8];
     const halfBlock = BLOCK_SPAN * 0.5; // 64
     const stallEdgeOffset = halfBlock - SIDEWALK_W * 0.65; // sits neatly on the sidewalk
+    const signOffset = halfBlock - 9;
+
+    // Pre-allocated layout specs so grid crossings are zero-allocation
+    const BLOCK_BUILDING_SLOTS = [
+        { ox: -32, oz: -32, w: 34, d: 34 },
+        { ox: 32, oz: -32, w: 34, d: 34 },
+        { ox: -32, oz: 32, w: 34, d: 34 },
+        { ox: 32, oz: 32, w: 34, d: 34 },
+        { ox: 0, oz: -28, w: 26, d: 28 },
+        { ox: 0, oz: 28, w: 26, d: 28 },
+    ];
+    const SIGN_CORNER_OFFSETS = [
+        { ox: -signOffset, oz: -signOffset, rotY: Math.PI * 0.25 },
+        { ox: signOffset, oz: -signOffset, rotY: -Math.PI * 0.25 },
+        { ox: -signOffset, oz: signOffset, rotY: -Math.PI * 0.25 },
+        { ox: signOffset, oz: signOffset, rotY: Math.PI * 0.25 },
+    ];
+    const STALL_FACE_SPECS = [
+        { isXFace: true, edgeSign: -1, rotY: -Math.PI / 2, nx: -1, nz: 0, salt: 301 },
+        { isXFace: true, edgeSign: 1, rotY: Math.PI / 2, nx: 1, nz: 0, salt: 302 },
+        { isXFace: false, edgeSign: -1, rotY: Math.PI, nx: 0, nz: -1, salt: 303 },
+        { isXFace: false, edgeSign: 1, rotY: 0, nx: 0, nz: 1, salt: 304 },
+    ];
+
+    // Disable stale origin-based frustum culling on all recycled InstancedMesh batches
+    scene.traverse((obj) => {
+        if (obj.isInstancedMesh) obj.frustumCulled = false;
+    });
+    skyDome.frustumCulled = false;
 
     function rebuildGridAround(centerGx, centerGz) {
         lastGridX = centerGx;
@@ -1515,17 +1544,8 @@ function initCity() {
 
                 // Deterministic buildings inside this block (staying clear of the 10-unit sidewalk perimeter)
                 // 6 buildings arranged in a 2x3 / perimeter pattern with varied heights
-                const slots = [
-                    { ox: -32, oz: -32, w: 34, d: 34 },
-                    { ox: 32, oz: -32, w: 34, d: 34 },
-                    { ox: -32, oz: 32, w: 34, d: 34 },
-                    { ox: 32, oz: 32, w: 34, d: 34 },
-                    { ox: 0, oz: -28, w: 26, d: 28 },
-                    { ox: 0, oz: 28, w: 26, d: 28 },
-                ];
-
-                for (let s = 0; s < 6; s++) {
-                    const slot = slots[s];
+                for (let s = 0; s < BLOCK_BUILDING_SLOTS.length; s++) {
+                    const slot = BLOCK_BUILDING_SLOTS[s];
                     const hRoll = hash2i(gx, gz, s * 17 + 3);
                     const wScale = 0.78 + hash2i(gx, gz, s * 17 + 7) * 0.28;
                     const dScale = 0.78 + hash2i(gx, gz, s * 17 + 11) * 0.28;
@@ -1580,19 +1600,12 @@ function initCity() {
                 }
 
                 // Vertical Neon Signs mounted on the 4 corners of the block facing the avenues
-                const signOffset = halfBlock - 9;
-                const signCorners = [
-                    { x: bx - signOffset, z: bz - signOffset, rotY: Math.PI * 0.25 },
-                    { x: bx + signOffset, z: bz - signOffset, rotY: -Math.PI * 0.25 },
-                    { x: bx - signOffset, z: bz + signOffset, rotY: -Math.PI * 0.25 },
-                    { x: bx + signOffset, z: bz + signOffset, rotY: Math.PI * 0.25 },
-                ];
                 for (let n = 0; n < neonGroups.length; n++) {
-                    const sc = signCorners[n];
+                    const sc = SIGN_CORNER_OFFSETS[n];
                     const sy = 22 + hash2i(gx, gz, 200 + n * 7) * 44;
                     const sw = 3.2 + hash2i(gx, gz, 201 + n * 7) * 2.2;
                     const sh = 14 + hash2i(gx, gz, 202 + n * 7) * 16;
-                    dummy.position.set(sc.x, sy, sc.z);
+                    dummy.position.set(bx + sc.ox, sy, bz + sc.oz);
                     dummy.rotation.set(0, sc.rotY, 0);
                     dummy.scale.set(sw, sh, 1);
                     dummy.updateMatrix();
@@ -1600,39 +1613,32 @@ function initCity() {
                 }
 
                 // 4 Textured Food Stalls (1 on each sidewalk face of the block)
-                const stallDefs = [
-                    // West sidewalk facing -X road
-                    { x: bx - stallEdgeOffset, z: bz + (hash2i(gx, gz, 301) - 0.5) * 48, rotY: -Math.PI / 2, nx: -1, nz: 0 },
-                    // East sidewalk facing +X road
-                    { x: bx + stallEdgeOffset, z: bz + (hash2i(gx, gz, 302) - 0.5) * 48, rotY: Math.PI / 2, nx: 1, nz: 0 },
-                    // North sidewalk facing -Z road
-                    { x: bx + (hash2i(gx, gz, 303) - 0.5) * 48, z: bz - stallEdgeOffset, rotY: Math.PI, nx: 0, nz: -1 },
-                    // South sidewalk facing +Z road
-                    { x: bx + (hash2i(gx, gz, 304) - 0.5) * 48, z: bz + stallEdgeOffset, rotY: 0, nx: 0, nz: 1 },
-                ];
-                for (let f = 0; f < 4; f++) {
-                    const st = stallDefs[f];
+                for (let f = 0; f < STALL_FACE_SPECS.length; f++) {
+                    const spec = STALL_FACE_SPECS[f];
+                    const alongJitter = (hash2i(gx, gz, spec.salt) - 0.5) * 48;
+                    const stX = spec.isXFace ? bx + spec.edgeSign * stallEdgeOffset : bx + alongJitter;
+                    const stZ = spec.isXFace ? bz + alongJitter : bz + spec.edgeSign * stallEdgeOffset;
                     const sw = 9.2;
                     const sh = 4.2;
                     const sd = 4.4;
 
                     // Textured food stall body (menu board, noren curtains, counter)
-                    dummy.position.set(st.x, sh * 0.5 + 0.7, st.z);
-                    dummy.rotation.set(0, st.rotY, 0);
+                    dummy.position.set(stX, sh * 0.5 + 0.7, stZ);
+                    dummy.rotation.set(0, spec.rotY, 0);
                     dummy.scale.set(sw, sh, sd);
                     dummy.updateMatrix();
                     stallBodies.setMatrixAt(stallIdx, dummy.matrix);
 
                     // Corrugated sloped awning overhanging the counter
-                    dummy.position.set(st.x + st.nx * 0.85, sh + 0.95, st.z + st.nz * 0.85);
-                    dummy.rotation.set(0, st.rotY, 0);
+                    dummy.position.set(stX + spec.nx * 0.85, sh + 0.95, stZ + spec.nz * 0.85);
+                    dummy.rotation.set(0, spec.rotY, 0);
                     dummy.rotateX(0.18);
                     dummy.scale.set(sw + 1.2, 0.35, sd + 2.2);
                     dummy.updateMatrix();
                     stallAwnings.setMatrixAt(stallIdx, dummy.matrix);
 
                     // Warm light pool spilling onto wet sidewalk & curb
-                    dummy.position.set(st.x + st.nx * 5.0, 0.76, st.z + st.nz * 5.0);
+                    dummy.position.set(stX + spec.nx * 5.0, 0.76, stZ + spec.nz * 5.0);
                     dummy.rotation.set(0, 0, 0);
                     dummy.scale.set(14, 1, 14);
                     dummy.updateMatrix();
@@ -1641,8 +1647,8 @@ function initCity() {
                     // Bind 3 rising smoke plumes to this food stall's grill/chimney
                     for (let k = 0; k < smokePerStall; k++) {
                         const sdItem = smokeData[smokeIdx++];
-                        sdItem.ox = st.x + st.nx * 1.4;
-                        sdItem.oz = st.z + st.nz * 1.4;
+                        sdItem.ox = stX + spec.nx * 1.4;
+                        sdItem.oz = stZ + spec.nz * 1.4;
                     }
 
                     stallIdx++;
