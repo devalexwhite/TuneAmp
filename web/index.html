@@ -7,9 +7,12 @@
     <title>TuneAmp — Local AI Radio</title>
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/city.js"></script>
     <script src="/player.js" defer></script>
 </head>
 <body>
+    <canvas id="city-canvas" aria-hidden="true"></canvas>
+    <button class="focus-restore" id="focus-restore" type="button" aria-label="Show UI" hidden>Show UI</button>
     <header class="masthead">
         <div class="shell masthead-inner">
             <div class="brand">
@@ -17,6 +20,7 @@
                 <span>Tune<span class="brand-amp">Amp</span></span>
             </div>
             <div class="masthead-controls">
+                <button class="focus-toggle" id="focus-toggle" type="button" aria-pressed="false" title="Hide UI (H)">Focus</button>
                 <div class="engine"><span class="light" id="engine-light" aria-hidden="true"></span><span id="engine-label">Engine on standby</span></div>
                 <!-- session controls -->
             </div>

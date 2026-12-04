@@ -355,3 +355,51 @@ async fn session_survives_restart_but_not_tampering_expiry_or_password_changes()
     let response = send(&changed, status(cookie), Body::empty()).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn city_3d_assets_require_auth_for_public_peers_and_serve_for_trusted() {
+    let app = app(Some(PASSWORD));
+    for path in ["/city.js", "/vendor/three.module.min.js"] {
+        let trusted = send(
+            &app,
+            request("127.0.0.1:1234", Method::GET, path),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(trusted.status(), StatusCode::OK, "trusted GET {path}");
+        assert_eq!(
+            trusted.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+
+        let public = send(&app, request(PUBLIC, Method::GET, path), Body::empty()).await;
+        assert_eq!(
+            public.status(),
+            StatusCode::UNAUTHORIZED,
+            "public GET {path}"
+        );
+    }
+
+    let login = send(
+        &app,
+        json_login(PUBLIC),
+        format!(r#"{{"password":"{PASSWORD}"}}"#),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = session_cookie(&login).split(';').next().unwrap();
+
+    for path in ["/city.js", "/vendor/three.module.min.js"] {
+        let authed = send(
+            &app,
+            request(PUBLIC, Method::GET, path).header(header::COOKIE, cookie),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(authed.status(), StatusCode::OK, "authed GET {path}");
+        assert_eq!(
+            authed.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+    }
+}
