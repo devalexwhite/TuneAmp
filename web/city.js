@@ -2819,7 +2819,7 @@ function initCity() {
             cancelAnimationFrame(rafId);
             rafId = 0;
         }
-        delete document.documentElement.dataset.city3d;
+        document.documentElement.removeAttribute("data-city3d");
         passes.dispose();
         renderer.dispose();
         REDUCED_MOTION.removeEventListener("change", onMotionChange);
@@ -2830,7 +2830,12 @@ function initCity() {
     rebuildGridAround(Math.round(cameraZ / CELL_SIZE));
 
     function tick(now) {
-        if (disposed || document.hidden || REDUCED_MOTION.matches) {
+        if (REDUCED_MOTION.matches) {
+            document.documentElement.removeAttribute("data-city3d");
+            rafId = 0;
+            return;
+        }
+        if (disposed || document.hidden) {
             rafId = 0;
             return;
         }
@@ -2980,11 +2985,11 @@ function initCity() {
         }
     }
 
-    function onMotionChange() {
-        if (REDUCED_MOTION.matches) {
+    function onMotionChange(event) {
+        if (event.matches) {
             if (rafId) cancelAnimationFrame(rafId);
             rafId = 0;
-            delete document.documentElement.dataset.city3d;
+            document.documentElement.removeAttribute("data-city3d");
         } else {
             start();
         }
