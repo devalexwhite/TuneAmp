@@ -363,6 +363,9 @@ function setFocusMode(active) {
                 : focusToggle;
         lastFocusedBeforeFocusMode = null;
         if (target && typeof target.focus === "function") target.focus();
+        if (document.activeElement !== target && focusToggle && typeof focusToggle.focus === "function") {
+            focusToggle.focus();
+        }
     }
 }
 
