@@ -25,11 +25,16 @@ const TELEMETRY_BYTES: usize = METER_BYTES; // 50 ms slices (20 Hz).
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
 pub struct AudioLevels {
+    pub stream_ms: u64,
     pub low: f32,
     pub mid: f32,
     pub high: f32,
 }
 
+const SUBNORMAL_FLOOR: f32 = 1e-20;
+
+/// Second-order Butterworth biquad (Q = 1/sqrt(2)); cascading two identical
+/// sections yields a 4th-order Linkwitz-Riley (-24 dB/oct) crossover slope.
 #[derive(Clone, Copy)]
 struct Biquad {
     b0: f32,
@@ -75,14 +80,22 @@ impl Biquad {
     }
 
     fn process(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        let z1 = self.b1 * x - self.a1 * y + self.z2;
+        let z2 = self.b2 * x - self.a2 * y;
+        if !y.is_finite() || !z1.is_finite() || !z2.is_finite() {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            return 0.0;
+        }
+        self.z1 = if z1.abs() < SUBNORMAL_FLOOR { 0.0 } else { z1 };
+        self.z2 = if z2.abs() < SUBNORMAL_FLOOR { 0.0 } else { z2 };
         y
     }
 }
 
-pub struct BandMeter {
+struct ChannelBank {
     low_lp1: Biquad,
     low_lp2: Biquad,
     mid_hp: Biquad,
@@ -91,7 +104,7 @@ pub struct BandMeter {
     high_hp2: Biquad,
 }
 
-impl Default for BandMeter {
+impl Default for ChannelBank {
     fn default() -> Self {
         let sr = SAMPLE_RATE as f32;
         Self {
@@ -105,11 +118,34 @@ impl Default for BandMeter {
     }
 }
 
+impl ChannelBank {
+    fn process(&mut self, sample: f32) -> (f32, f32, f32) {
+        let low = self.low_lp2.process(self.low_lp1.process(sample));
+        let mid = self.mid_lp.process(self.mid_hp.process(sample));
+        let high = self.high_hp2.process(self.high_hp1.process(sample));
+        (low, mid, high)
+    }
+}
+
+#[derive(Default)]
+pub struct BandMeter {
+    left: ChannelBank,
+    right: ChannelBank,
+}
+
 impl BandMeter {
+    #[cfg(test)]
     pub fn analyze_pcm(&mut self, pcm: &[u8]) -> AudioLevels {
+        self.analyze_pcm_at(pcm, 0)
+    }
+
+    pub fn analyze_pcm_at(&mut self, pcm: &[u8], stream_ms: u64) -> AudioLevels {
         let (frames, _) = pcm.as_chunks::<FRAME_BYTES>();
         if frames.is_empty() {
-            return AudioLevels::default();
+            return AudioLevels {
+                stream_ms,
+                ..AudioLevels::default()
+            };
         }
         let mut low_sq = 0.0_f64;
         let mut mid_sq = 0.0_f64;
@@ -117,16 +153,15 @@ impl BandMeter {
         for frame in frames {
             let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
             let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-            let mono = 0.5 * (left + right);
-            let low = self.low_lp2.process(self.low_lp1.process(mono));
-            let mid = self.mid_lp.process(self.mid_hp.process(mono));
-            let high = self.high_hp2.process(self.high_hp1.process(mono));
-            low_sq += f64::from(low) * f64::from(low);
-            mid_sq += f64::from(mid) * f64::from(mid);
-            high_sq += f64::from(high) * f64::from(high);
+            let (ll, lm, lh) = self.left.process(left);
+            let (rl, rm, rh) = self.right.process(right);
+            low_sq += 0.5 * (f64::from(ll) * f64::from(ll) + f64::from(rl) * f64::from(rl));
+            mid_sq += 0.5 * (f64::from(lm) * f64::from(lm) + f64::from(rm) * f64::from(rm));
+            high_sq += 0.5 * (f64::from(lh) * f64::from(lh) + f64::from(rh) * f64::from(rh));
         }
         let n = frames.len() as f64;
         AudioLevels {
+            stream_ms,
             low: rms_to_level((low_sq / n).sqrt() as f32),
             mid: rms_to_level((mid_sq / n).sqrt() as f32),
             high: rms_to_level((high_sq / n).sqrt() as f32),
@@ -257,6 +292,7 @@ async fn mix(
         input,
         deadline: Instant::now(),
         meter: BandMeter::default(),
+        elapsed_frames: 0,
     };
     if !station.vocals {
         let fade_in = &mut current.pcm[..CHUNK_BYTES * 3];
@@ -296,7 +332,10 @@ async fn mix(
         next = match queue.try_recv() {
             Ok(segment) => segment,
             Err(mpsc::error::TryRecvError::Empty) => {
-                station.send_levels(AudioLevels::default());
+                station.send_levels(AudioLevels {
+                    stream_ms: writer.stream_ms(),
+                    ..AudioLevels::default()
+                });
                 station.set_phase(Phase::Buffering);
                 tracing::warn!(station = station.id, "broadcast waiting for audio");
                 let segment = queue.recv().await.context("station queue closed")?;
@@ -327,17 +366,24 @@ struct PacedInput {
     input: ChildStdin,
     deadline: Instant,
     meter: BandMeter,
+    elapsed_frames: u64,
 }
 
 impl PacedInput {
+    fn stream_ms(&self) -> u64 {
+        self.elapsed_frames * 1000 / SAMPLE_RATE as u64
+    }
+
     async fn send(&mut self, station: &Station, pcm: &[u8]) -> Result<()> {
         // Restart pacing after a stall instead of sending an accumulated burst.
         self.deadline = self.deadline.max(Instant::now());
         for chunk in pcm.chunks(TELEMETRY_BYTES) {
             sleep_until(self.deadline).await;
-            station.send_levels(self.meter.analyze_pcm(chunk));
-            self.input.write_all(chunk).await?;
             let frames = chunk.len() / FRAME_BYTES;
+            let stream_ms = self.stream_ms();
+            station.send_levels(self.meter.analyze_pcm_at(chunk, stream_ms));
+            self.input.write_all(chunk).await?;
+            self.elapsed_frames += frames as u64;
             self.deadline += Duration::from_secs_f64(frames as f64 / SAMPLE_RATE as f64);
         }
         Ok(())
@@ -463,6 +509,71 @@ mod tests {
         assert!(
             high.high > high.low + 0.4,
             "expected high >> low for 5000 Hz sine, got {high:?}"
+        );
+    }
+
+    #[test]
+    fn band_meter_preserves_antiphase_stereo_energy() {
+        let frames = SAMPLE_RATE / 10;
+        let mut antiphase = Vec::with_capacity(frames * FRAME_BYTES);
+        for i in 0..frames {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let sample = (2.0 * PI * 100.0 * t).sin() * 0.5;
+            antiphase.extend_from_slice(&sample.to_le_bytes());
+            antiphase.extend_from_slice(&(-sample).to_le_bytes());
+        }
+        let mut meter = BandMeter::default();
+        let levels = meter.analyze_pcm(&antiphase);
+        assert!(
+            levels.low > 0.6,
+            "expected antiphase stereo bass to preserve energy, got {levels:?}"
+        );
+    }
+
+    #[test]
+    fn band_meter_flushes_subnormals_after_tone_to_silence() {
+        let frames = SAMPLE_RATE / 10;
+        let mut meter = BandMeter::default();
+        let _ = meter.analyze_pcm(&sine_pcm(100.0, 0.5, frames));
+        let silence = vec![0; frames * FRAME_BYTES];
+        for _ in 0..20 {
+            let _ = meter.analyze_pcm(&silence);
+        }
+        let check_biquad = |b: &Biquad| {
+            assert!(!b.z1.is_subnormal(), "z1 should not be subnormal: {}", b.z1);
+            assert!(!b.z2.is_subnormal(), "z2 should not be subnormal: {}", b.z2);
+        };
+        for bank in [&meter.left, &meter.right] {
+            check_biquad(&bank.low_lp1);
+            check_biquad(&bank.low_lp2);
+            check_biquad(&bank.mid_hp);
+            check_biquad(&bank.mid_lp);
+            check_biquad(&bank.high_hp1);
+            check_biquad(&bank.high_hp2);
+        }
+        assert_eq!(meter.analyze_pcm(&silence), AudioLevels::default());
+    }
+
+    #[test]
+    fn band_meter_recovers_from_nan_and_inf_samples() {
+        let frames = SAMPLE_RATE / 10;
+        let mut meter = BandMeter::default();
+        let mut bad = Vec::with_capacity(16 * FRAME_BYTES);
+        for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0] {
+            for _ in 0..4 {
+                bad.extend_from_slice(&sample.to_le_bytes());
+                bad.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let bad_levels = meter.analyze_pcm(&bad);
+        assert!(bad_levels.low.is_finite());
+        assert!(bad_levels.mid.is_finite());
+        assert!(bad_levels.high.is_finite());
+
+        let recovered = meter.analyze_pcm(&sine_pcm(1000.0, 0.5, frames));
+        assert!(
+            recovered.mid > 0.6,
+            "expected meter to recover after NaN/Inf, got {recovered:?}"
         );
     }
 }

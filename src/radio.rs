@@ -157,7 +157,7 @@ impl Station {
     }
 
     pub fn send_levels(&self, levels: AudioLevels) {
-        let _ = self.levels.send(levels);
+        self.levels.send_replace(levels);
     }
 
     pub fn subscribe_levels(&self) -> watch::Receiver<AudioLevels> {

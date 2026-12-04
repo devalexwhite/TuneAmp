@@ -308,7 +308,7 @@ async fn levels(
         .filter(|station| station.id == station_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     if station.cancelled.is_cancelled() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return Err(StatusCode::NOT_FOUND);
     }
     let mut rx = station.subscribe_levels();
     let stream = async_stream::stream! {
@@ -488,5 +488,35 @@ mod tests {
                 "expected 400 for payload: {invalid_payload}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn levels_returns_not_found_for_failed_and_retuned_stations() {
+        let radio = Arc::new(Radio::new(CancellationToken::new()));
+        radio.tune("Lo-Fi Rain".to_owned(), false, LyricLanguage::English, None);
+        let station = radio.station().unwrap();
+        let id = station.id;
+
+        // Failed / cancelled station returns 404.
+        station.set_phase(crate::radio::Phase::Failed);
+        station.cancelled.cancel();
+        let err = match levels(State(radio.clone()), Path(id)).await {
+            Ok(_) => panic!("expected 404 for failed station"),
+            Err(status) => status,
+        };
+        assert_eq!(err, StatusCode::NOT_FOUND);
+
+        // Retuning replaces station ID; old ID returns 404.
+        radio.tune(
+            "Dark Ambient".to_owned(),
+            false,
+            LyricLanguage::English,
+            None,
+        );
+        let err = match levels(State(radio), Path(id)).await {
+            Ok(_) => panic!("expected 404 for retuned station"),
+            Err(status) => status,
+        };
+        assert_eq!(err, StatusCode::NOT_FOUND);
     }
 }

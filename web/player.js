@@ -46,11 +46,17 @@ let spectrum;
 let animation = 0;
 let cityAudioTarget;
 const audioBands = { bass: 0, mid: 0, treble: 0 };
+const spectrumBandValues = [0, 0, 0];
 const serverLevels = { low: 0, mid: 0, high: 0 };
+const serverLevelQueue = [];
+const MAX_LEVEL_QUEUE = 160;
+let levelsAnchorStreamMs = null;
 let serverLevelsAt = 0;
 let levelsSource = null;
 let levelsStationId = null;
 let lastAnalyserSignalAt = 0;
+let playbackStartedAt = 0;
+let internalPause = false;
 let forceServerFallback = false;
 let activeAudioSource = "idle";
 const ANALYSER_SILENCE_FALLBACK_MS = 300;
@@ -187,6 +193,8 @@ function closeLevelsStream() {
         levelsSource = null;
     }
     levelsStationId = null;
+    serverLevelQueue.length = 0;
+    levelsAnchorStreamMs = null;
     serverLevels.low = 0;
     serverLevels.mid = 0;
     serverLevels.high = 0;
@@ -203,15 +211,49 @@ function openLevelsStream(stationId) {
         if (source !== levelsSource) return;
         try {
             const data = JSON.parse(event.data);
-            serverLevels.low = Math.max(0, Math.min(1, Number(data.low) || 0));
-            serverLevels.mid = Math.max(0, Math.min(1, Number(data.mid) || 0));
-            serverLevels.high = Math.max(0, Math.min(1, Number(data.high) || 0));
+            const frame = {
+                streamMs: Number.isFinite(Number(data.stream_ms)) ? Number(data.stream_ms) : null,
+                low: Math.max(0, Math.min(1, Number(data.low) || 0)),
+                mid: Math.max(0, Math.min(1, Number(data.mid) || 0)),
+                high: Math.max(0, Math.min(1, Number(data.high) || 0)),
+            };
+            serverLevels.low = frame.low;
+            serverLevels.mid = frame.mid;
+            serverLevels.high = frame.high;
             serverLevelsAt = performance.now();
+            if (frame.streamMs !== null) {
+                if (levelsAnchorStreamMs === null) {
+                    levelsAnchorStreamMs = frame.streamMs;
+                }
+                serverLevelQueue.push(frame);
+                if (serverLevelQueue.length > MAX_LEVEL_QUEUE) {
+                    serverLevelQueue.shift();
+                }
+            }
         } catch {
             // Ignore malformed telemetry frames.
         }
     };
     levelsSource = source;
+}
+
+function sampleAlignedServerLevels() {
+    if (serverLevelQueue.length === 0 || levelsAnchorStreamMs === null) {
+        return serverLevels;
+    }
+    const targetMs = levelsAnchorStreamMs + (Number.isFinite(audio.currentTime) ? audio.currentTime * 1000 : 0);
+    // Drop frames that are well behind the current playback position, keeping at least one.
+    while (serverLevelQueue.length > 1 && serverLevelQueue[1].streamMs <= targetMs) {
+        serverLevelQueue.shift();
+    }
+    const head = serverLevelQueue[0];
+    const tail = serverLevelQueue[serverLevelQueue.length - 1];
+    // If playback drifted far outside the buffered window, re-anchor gracefully.
+    if (targetMs < head.streamMs - 1500 || targetMs > tail.streamMs + 1500) {
+        levelsAnchorStreamMs = tail.streamMs - (Number.isFinite(audio.currentTime) ? audio.currentTime * 1000 : 0);
+        return tail;
+    }
+    return head;
 }
 
 function disconnect(next = "idle") {
@@ -220,9 +262,14 @@ function disconnect(next = "idle") {
     if (streamId !== null) {
         streamId = null;
         streamAttempt++;
-        audio.pause();
-        audio.removeAttribute("src");
-        audio.load();
+        internalPause = true;
+        try {
+            audio.pause();
+            audio.removeAttribute("src");
+            audio.load();
+        } finally {
+            internalPause = false;
+        }
     }
     stopSpectrum();
 }
@@ -362,7 +409,9 @@ function drawSpectrum(mode) {
     graph.fillStyle = live ? spectrumGradient : "#355754";
     const totalBars = spectrumBars * bandBoost.length;
     const step = spectrumWidth / totalBars;
-    const bandValues = [audioBands.bass, audioBands.mid, audioBands.treble];
+    spectrumBandValues[0] = audioBands.bass;
+    spectrumBandValues[1] = audioBands.mid;
+    spectrumBandValues[2] = audioBands.treble;
     const now = performance.now() * 0.004;
     for (let i = 0; i < totalBars; i++) {
         let strength = 0;
@@ -373,9 +422,9 @@ function drawSpectrum(mode) {
         } else if (mode === "server") {
             const bandIndex = Math.floor(i / spectrumBars);
             const posInBand = (i % spectrumBars) / Math.max(1, spectrumBars - 1);
-            const base = bandValues[bandIndex];
-            const prev = bandValues[Math.max(0, bandIndex - 1)];
-            const next = bandValues[Math.min(2, bandIndex + 1)];
+            const base = spectrumBandValues[bandIndex];
+            const prev = spectrumBandValues[Math.max(0, bandIndex - 1)];
+            const next = spectrumBandValues[Math.min(2, bandIndex + 1)];
             const blend = posInBand < 0.5
                 ? prev * (0.5 - posInBand) * 0.45 + base * (1 - (0.5 - posInBand) * 0.45)
                 : next * (posInBand - 0.5) * 0.45 + base * (1 - (posInBand - 0.5) * 0.45);
@@ -411,24 +460,21 @@ function animateSpectrum() {
         }
     }
     const serverFresh = serverLevelsAt > 0 && (now - serverLevelsAt) < SERVER_LEVELS_STALE_MS;
-    const analyserRecentlyActive = analyserReady && (analyserHasSignal || (now - lastAnalyserSignalAt) < ANALYSER_SILENCE_FALLBACK_MS);
+    const silenceRef = lastAnalyserSignalAt > 0 ? lastAnalyserSignalAt : playbackStartedAt;
+    const analyserInHoldOff = analyserReady && (analyserHasSignal || (now - silenceRef) < ANALYSER_SILENCE_FALLBACK_MS);
 
-    if (analyserRecentlyActive && analyserHasSignal) {
+    if (analyserInHoldOff) {
         activeAudioSource = "analyser";
         audioBands.bass = readBand(0);
         audioBands.mid = readBand(1);
         audioBands.treble = readBand(2);
     } else if (serverFresh) {
         activeAudioSource = "server";
+        const aligned = sampleAlignedServerLevels();
         const smooth = 0.28;
-        audioBands.bass += (serverLevels.low - audioBands.bass) * smooth;
-        audioBands.mid += (serverLevels.mid - audioBands.mid) * smooth;
-        audioBands.treble += (serverLevels.high - audioBands.treble) * smooth;
-    } else if (analyserRecentlyActive) {
-        activeAudioSource = "analyser";
-        audioBands.bass = readBand(0);
-        audioBands.mid = readBand(1);
-        audioBands.treble = readBand(2);
+        audioBands.bass += (aligned.low - audioBands.bass) * smooth;
+        audioBands.mid += (aligned.mid - audioBands.mid) * smooth;
+        audioBands.treble += (aligned.high - audioBands.treble) * smooth;
     } else {
         activeAudioSource = "idle";
         audioBands.bass = audioBands.mid = audioBands.treble = 0;
@@ -480,10 +526,17 @@ audio.addEventListener("play", resumeAudioContext);
 audio.addEventListener("playing", () => {
     if (streamId === null) return;
     playback = "playing";
+    playbackStartedAt = performance.now();
     connectCityAudio();
     resumeAudioContext();
     openLevelsStream(streamId);
     startSpectrum();
+    render();
+});
+audio.addEventListener("pause", () => {
+    if (internalPause || streamId === null) return;
+    wantsAudio = false;
+    disconnect("paused");
     render();
 });
 audio.addEventListener("waiting", () => {
