@@ -21,9 +21,8 @@ const CHUNK_BYTES: usize = CHUNK_FRAMES * FRAME_BYTES;
 const METER_BYTES: usize = SAMPLE_RATE / 20 * FRAME_BYTES;
 const QUIET_POWER: f32 = 0.00004; // Approximately -44 dBFS RMS.
 
-pub fn trim_quiet_edges(pcm: &mut Vec<u8>) -> Result<()> {
-    // Generated clips can contain quiet intros or outros longer than the overlap.
-    // Trim only the edges, keeping any rests inside the music.
+pub fn prepare_clip(pcm: &mut Vec<u8>, vocals: bool) -> Result<()> {
+    // Use the meter to reject silent clips, but preserve quiet vocal phrases.
     let (windows, _) = pcm.as_chunks::<METER_BYTES>();
     let first = windows
         .iter()
@@ -38,8 +37,10 @@ pub fn trim_quiet_edges(pcm: &mut Vec<u8>) -> Result<()> {
     if end - start < SAMPLE_RATE * FRAME_BYTES * 10 {
         bail!("generated clip has less than ten seconds of music");
     }
-    pcm.truncate(end);
-    pcm.drain(..start);
+    if !vocals {
+        pcm.truncate(end);
+        pcm.drain(..start);
+    }
     Ok(())
 }
 
@@ -117,7 +118,7 @@ async fn encode(station: &Station, queue: &mut mpsc::Receiver<Segment>) -> Resul
             if count == 0 {
                 return Err::<(), _>(anyhow::anyhow!("encoder closed its output"));
             }
-            let _ = station.audio.send(Bytes::copy_from_slice(&buffer[..count]));
+            station.send_audio(Bytes::copy_from_slice(&buffer[..count]));
         }
     };
     tokio::try_join!(mix(station, queue, input, first, second), relay)?;
@@ -135,22 +136,39 @@ async fn mix(
         input,
         deadline: Instant::now(),
     };
-    let fade_in = &mut current.pcm[..CHUNK_BYTES * 3];
-    let silence = vec![0; fade_in.len()];
-    crossfade(&silence, fade_in);
+    if !station.vocals {
+        let fade_in = &mut current.pcm[..CHUNK_BYTES * 3];
+        let silence = vec![0; fade_in.len()];
+        crossfade(&silence, fade_in);
+    }
     station.set_current_lyrics(current.lyrics.clone());
     station.set_phase(Phase::Live);
+    if station.vocals {
+        // Encoder and decoder priming happens ahead of the cleaned vocal clip.
+        writer.send(&[0; CHUNK_BYTES]).await?;
+    }
     writer
         .send(&current.pcm[..current.pcm.len() - FADE_BYTES])
         .await?;
 
+    let mut transition = vec![0; FADE_BYTES];
     loop {
         let tail = &current.pcm[current.pcm.len() - FADE_BYTES..];
-        crossfade(tail, &mut next.pcm[..FADE_BYTES]);
+        let overlap = if station.vocals {
+            // Overlap vocal clips only across digital silence. Quiet audio
+            // can contain the first syllable and must be played at full gain.
+            transition.fill(0);
+            crossfade(tail, &mut transition);
+            writer.send(&transition).await?;
+            silent_prefix(&next.pcm[..FADE_BYTES])
+        } else {
+            crossfade(tail, &mut next.pcm[..FADE_BYTES]);
+            0
+        };
         station.set_current_lyrics(next.lyrics.clone());
         station.note_transition();
         writer
-            .send(&next.pcm[..next.pcm.len() - FADE_BYTES])
+            .send(&next.pcm[overlap..next.pcm.len() - FADE_BYTES])
             .await?;
         current = next;
         next = match queue.try_recv() {
@@ -165,6 +183,21 @@ async fn mix(
             Err(mpsc::error::TryRecvError::Disconnected) => bail!("station queue closed"),
         };
     }
+}
+
+fn silent_prefix(pcm: &[u8]) -> usize {
+    pcm.as_chunks::<FRAME_BYTES>()
+        .0
+        .iter()
+        .take_while(|frame| {
+            frame
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|sample| f32::from_le_bytes(*sample) == 0.0)
+        })
+        .count()
+        * FRAME_BYTES
 }
 
 struct PacedInput {
@@ -240,9 +273,23 @@ mod tests {
         clip.extend_from_slice(&music);
         clip.resize(clip.len() + 2 * METER_BYTES, 0);
 
-        trim_quiet_edges(&mut clip).unwrap();
+        prepare_clip(&mut clip, false).unwrap();
 
         assert_eq!(clip, music);
-        assert!(trim_quiet_edges(&mut vec![0; 2 * METER_BYTES]).is_err());
+        assert!(prepare_clip(&mut vec![0; 2 * METER_BYTES], false).is_err());
+    }
+
+    #[test]
+    fn vocal_clip_keeps_the_quiet_opening_and_only_overlaps_silence() {
+        let mut clip = vec![0; 2 * METER_BYTES];
+        clip.extend(std::iter::repeat_n(0.005_f32, METER_BYTES / 4).flat_map(f32::to_le_bytes));
+        clip.extend(std::iter::repeat_n(0.25_f32, SAMPLE_RATE * 2 * 11).flat_map(f32::to_le_bytes));
+        let original = clip.clone();
+
+        prepare_clip(&mut clip, true).unwrap();
+
+        assert_eq!(clip, original);
+        assert_eq!(silent_prefix(&clip), 2 * METER_BYTES);
+        assert_eq!(silent_prefix(&clip[2 * METER_BYTES..]), 0);
     }
 }

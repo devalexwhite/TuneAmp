@@ -68,7 +68,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub async fn start(config: &WorkerConfig) -> Result<(Self, Model)> {
+    pub fn start(config: &WorkerConfig) -> Result<Self> {
         let mut child = Command::new(&config.python)
             .arg("-u")
             .arg(&config.script)
@@ -82,16 +82,19 @@ impl Worker {
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("could not start {}", config.python.display()))?;
-        let mut worker = Self {
+        Ok(Self {
             input: child.stdin.take().context("worker stdin unavailable")?,
             output: BufReader::new(child.stdout.take().context("worker stdout unavailable")?),
             child,
-        };
-        match timeout(Duration::from_secs(1_800), worker.reply())
+        })
+    }
+
+    pub async fn ready(&mut self) -> Result<Model> {
+        match timeout(Duration::from_secs(1_800), self.reply())
             .await
             .context("worker startup timed out")??
         {
-            Reply::Ready(model) => Ok((worker, model)),
+            Reply::Ready(model) => Ok(model),
             Reply::Error { message } => bail!("worker initialization failed: {message}"),
             Reply::Segment { .. } => bail!("worker sent audio before initialization"),
         }

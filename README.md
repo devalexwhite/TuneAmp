@@ -24,11 +24,13 @@ TuneAmp uses the direct TCP peer address. Use port forwarding that preserves the
 
 ## How the station streams
 
-Rust starts the inference worker and primes two 24-second stereo segments before going live. It keeps up to two segments queued, trims quiet audio at the edges, and mixes a two-second crossfade in PCM. One FFmpeg encoder runs for the lifetime of the station. Each listener receives the same live 128 kbps stereo MP3 stream. Retuning closes the previous stream and discards its queued audio. Any generation already underway finishes before the worker starts the new station.
+The first listener starts the CUDA worker and primes two stereo segments (24 seconds for instrumental, 48 seconds for vocals). TuneAmp keeps up to two segments queued. It trims quiet instrumental edges and crossfades instrumental tracks over two seconds. For vocal tracks, the outgoing fade overlaps only digital silence in the incoming clip, so even quiet openings play at full gain. One FFmpeg encoder sends the shared 128 kbps stereo MP3 stream for each playback session.
+
+Retuning closes the previous stream and discards its buffer. When the last listener leaves, TuneAmp stops queuing music. A generation already in progress can finish during the grace period. The worker exits after `TUNEAMP_IDLE_UNLOAD_SECS` without listeners (300 seconds by default), releasing its GPU memory. The next listener starts at the opening of a fresh playback session. If the worker is still warm, the new session reuses it.
 
 - `POST /api/station` accepts `{"genre":"Blade Runner Synthwave"}` and returns the new station ID in `station.id`.
 - `GET /api/status` returns the engine and current station status, including segment timing, peak CUDA allocator memory, and transition counts.
-- `GET /api/stream/{station_id}` starts a chunked MP3 response for the current station.
+- `GET /api/stream/{station_id}` starts a chunked MP3 response for the current station. Connect as soon as tuning returns the ID, including during engine warm-up.
 
 ## Install as a user service
 

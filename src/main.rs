@@ -7,6 +7,7 @@ use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -25,12 +26,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     inference::WorkerConfig,
-    radio::{LyricLanguage, Radio, Status},
+    radio::{ListenError, LyricLanguage, Radio, Status},
 };
 
 const DEFAULT_PORT: u16 = 7842;
+const DEFAULT_IDLE_UNLOAD_SECS: u64 = 300;
 const MAX_GENRE_CHARS: usize = 160;
 const MAX_THEME_CHARS: usize = 160;
+const STREAM_HEADERS: [(header::HeaderName, &str); 3] = [
+    (header::CONTENT_TYPE, "audio/mpeg"),
+    (header::CACHE_CONTROL, "no-store, no-transform"),
+    (header::ACCEPT_RANGES, "none"),
+];
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -41,6 +48,16 @@ async fn main() -> Result<()> {
         .map(|value| value.parse().context("TUNEAMP_PORT must be a valid port"))
         .transpose()?
         .unwrap_or(DEFAULT_PORT);
+    let idle_unload_secs = std::env::var("TUNEAMP_IDLE_UNLOAD_SECS")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse()
+                .context("TUNEAMP_IDLE_UNLOAD_SECS must be a nonnegative integer")
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_IDLE_UNLOAD_SECS);
     let worker_config = WorkerConfig {
         python: std::env::var_os("TUNEAMP_PYTHON")
             .unwrap_or_else(|| ".venv/bin/python".into())
@@ -56,7 +73,11 @@ async fn main() -> Result<()> {
     let radio = Arc::new(Radio::new(shutdown.clone()));
     let supervisor = tokio::spawn({
         let radio = radio.clone();
-        async move { radio.supervise(worker_config).await }
+        async move {
+            radio
+                .supervise(worker_config, Duration::from_secs(idle_unload_secs))
+                .await
+        }
     });
     tracing::info!(address = %listener.local_addr()?, "TuneAmp listening");
     let auth = auth::Auth::new(std::env::var("TUNEAMP_PASSWORD").ok().as_deref());
@@ -108,7 +129,7 @@ fn router(radio: Arc<Radio>, auth: Arc<auth::Auth>) -> Router {
             "/api/station",
             post(tune).layer(DefaultBodyLimit::max(4096)),
         )
-        .route("/api/stream/{station_id}", get(stream))
+        .route("/api/stream/{station_id}", get(stream).head(stream_headers))
         .with_state(radio)
         .merge(auth::routes(auth.clone()))
         .layer(middleware::from_fn_with_state(auth, auth::gate))
@@ -222,20 +243,16 @@ async fn stream(
     State(radio): State<Arc<Radio>>,
     Path(station_id): Path<u64>,
 ) -> Result<Response, StatusCode> {
-    let station = radio
-        .station()
-        .filter(|station| station.id == station_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    if station.cancelled.is_cancelled() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let mut audio = station.audio.subscribe();
+    let mut listener = radio.listen(station_id).map_err(|error| match error {
+        ListenError::StationNotFound => StatusCode::NOT_FOUND,
+        ListenError::StationUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
     let body = async_stream::stream! {
         loop {
             tokio::select! {
                 biased;
-                _ = station.cancelled.cancelled() => break,
-                data = audio.recv() => match data {
+                _ = listener.station.cancelled.cancelled() => break,
+                data = listener.audio.recv() => match data {
                     Ok(bytes) => yield Ok::<_, Infallible>(bytes),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -243,15 +260,21 @@ async fn stream(
             }
         }
     };
-    Ok((
-        [
-            (header::CONTENT_TYPE, "audio/mpeg"),
-            (header::CACHE_CONTROL, "no-store, no-transform"),
-            (header::ACCEPT_RANGES, "none"),
-        ],
-        Body::from_stream(body),
-    )
-        .into_response())
+    Ok((STREAM_HEADERS, Body::from_stream(body)).into_response())
+}
+
+async fn stream_headers(
+    State(radio): State<Arc<Radio>>,
+    Path(station_id): Path<u64>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let station = radio
+        .station()
+        .filter(|station| station.id == station_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if station.cancelled.is_cancelled() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(STREAM_HEADERS)
 }
 
 async fn shutdown_signal() {
