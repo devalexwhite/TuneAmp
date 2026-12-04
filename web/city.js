@@ -509,10 +509,10 @@ function initCity() {
             subtitle: "A NEW LIFE AWAITS",
             primary: "#6ef5e4",
             secondary: "#ffb775",
-            x: -14,
-            y: 66,
-            z: -108,
-            yaw: 0.32,
+            x: -16,
+            y: 65,
+            z: -102,
+            yaw: 0.72,
             speed: 4.5,
         },
         {
@@ -714,6 +714,29 @@ function initCity() {
     let lastTime = performance.now();
     let rafId = 0;
     let frameCount = 0;
+    let disposed = false;
+
+    function teardown() {
+        if (disposed) return;
+        disposed = true;
+        if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+        }
+        delete document.documentElement.dataset.city3d;
+        window.removeEventListener("resize", onResize);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        if (window.TuneAmpCity) {
+            window.TuneAmpCity.getDebugState = () => ({
+                active: false,
+                frameCount,
+                audio: { ...smoothAudio },
+                blimpCount: blimps.length,
+                rainCount,
+                cameraZ: camera.position.z,
+            });
+        }
+    }
 
     function updateInstancedBoxes(mesh, list, dz) {
         for (let i = 0; i < list.length; i++) {
@@ -904,13 +927,14 @@ function initCity() {
     }
 
     function start() {
-        if (!rafId && !document.hidden) {
+        if (!disposed && !rafId && !document.hidden) {
             lastTime = performance.now();
             rafId = requestAnimationFrame(tick);
         }
     }
 
     function onResize() {
+        if (disposed) return;
         const w = window.innerWidth;
         const h = Math.max(window.innerHeight, 1);
         camera.aspect = w / h;
@@ -919,8 +943,8 @@ function initCity() {
         renderer.setSize(w, h, false);
     }
 
-    window.addEventListener("resize", onResize);
-    document.addEventListener("visibilitychange", () => {
+    function onVisibilityChange() {
+        if (disposed) return;
         if (document.hidden) {
             if (rafId) {
                 cancelAnimationFrame(rafId);
@@ -929,7 +953,19 @@ function initCity() {
         } else {
             start();
         }
+    }
+
+    window.addEventListener("resize", onResize);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    canvas.addEventListener("webglcontextlost", (event) => {
+        event.preventDefault();
+        teardown();
     });
+    if (typeof REDUCED_MOTION.addEventListener === "function") {
+        REDUCED_MOTION.addEventListener("change", (event) => {
+            if (event.matches) teardown();
+        });
+    }
 
     // Expose clean integration hook for player.js and verification
     window.TuneAmpCity = {

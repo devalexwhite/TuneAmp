@@ -332,10 +332,38 @@ for (const event of ["ended", "error"]) {
         render();
     });
 }
+const concealedRegions = [document.querySelector(".masthead"), document.querySelector("main")].filter(Boolean);
+let lastFocusedBeforeFocusMode = null;
+
 function setFocusMode(active) {
+    const currentlyActive = document.body.classList.contains("focus-mode");
+    if (active === currentlyActive) return;
+
+    if (active) {
+        const activeEl = document.activeElement;
+        lastFocusedBeforeFocusMode =
+            activeEl && activeEl !== document.body && activeEl !== focusRestore ? activeEl : focusToggle;
+    }
+
     document.body.classList.toggle("focus-mode", active);
+    for (const region of concealedRegions) {
+        region.inert = active;
+        if (active) region.setAttribute("aria-hidden", "true");
+        else region.removeAttribute("aria-hidden");
+    }
     if (focusToggle) focusToggle.setAttribute("aria-pressed", String(active));
     if (focusRestore) focusRestore.hidden = !active;
+
+    if (active) {
+        if (focusRestore) focusRestore.focus();
+    } else {
+        const target =
+            lastFocusedBeforeFocusMode && lastFocusedBeforeFocusMode.isConnected
+                ? lastFocusedBeforeFocusMode
+                : focusToggle;
+        lastFocusedBeforeFocusMode = null;
+        if (target && typeof target.focus === "function") target.focus();
+    }
 }
 
 if (focusToggle) {

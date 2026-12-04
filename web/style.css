@@ -15,6 +15,14 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; min-height: 100vh; }
+.city-fallback {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background: url("/city.webp") center 48% / cover no-repeat, #0a0e11;
+}
+html[data-city3d="true"] .city-fallback { display: none; }
 #city-canvas {
     position: fixed;
     inset: 0;
@@ -58,25 +66,27 @@ body.focus-mode main {
     right: 18px;
     bottom: 18px;
     z-index: 20;
-    min-height: 36px;
-    padding: 0 14px;
-    border: 1px solid #4d7c7588;
-    border-radius: 20px;
-    background: #0a121699;
-    backdrop-filter: blur(8px);
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 16px;
+    border: 1px solid #62a89db3;
+    border-radius: 22px;
+    background: #081116cc;
+    backdrop-filter: blur(10px);
     color: var(--ink);
     font: 11px var(--mono);
     letter-spacing: .06em;
     text-transform: uppercase;
-    opacity: .42;
+    opacity: .74;
+    box-shadow: 0 4px 18px #00000066;
     transition: opacity .2s ease, border-color .2s ease, background .2s ease;
 }
 .focus-restore:hover,
 .focus-restore:focus-visible,
 .focus-restore:active {
-    opacity: .96;
+    opacity: .98;
     border-color: var(--teal);
-    background: #102226dd;
+    background: #102226ee;
 }
 .focus-restore[hidden] { display: none; }
 button, input { font: inherit; }
@@ -149,9 +159,8 @@ html[data-city3d="true"] .masthead {
     position: relative;
     min-height: 380px;
     background:
-        linear-gradient(90deg, #0b1114e8 3%, #0b1114ad 32%, #0b11141a 70%, #0b111448 100%),
-        linear-gradient(0deg, var(--bg) 0%, #0b111421 58%, #0b11142b 100%),
-        url("/city.webp") center 48% / cover no-repeat, #152327;
+        linear-gradient(90deg, #0b1114d9 3%, #0b111494 32%, #0b111418 70%, #0b111438 100%),
+        linear-gradient(0deg, #0a0e11c8 0%, #0b11141a 58%, #0b111424 100%);
 }
 html[data-city3d="true"] .hero {
     background:
@@ -529,13 +538,22 @@ html[data-city3d="true"] .panel {
 
 @media (max-width: 660px) {
     .shell { width: calc(100% - 32px); }
-    .masthead-inner { min-height: 55px; }
+    .masthead-inner {
+        min-height: 55px;
+        flex-wrap: wrap;
+        padding-block: 8px;
+        gap: 8px 12px;
+    }
+    .masthead-controls {
+        flex-wrap: wrap;
+        gap: 6px 8px;
+        justify-content: flex-end;
+    }
     .brand { font-size: 21px; }
     .brand-icon { width: 27px; height: 27px; }
     .engine { font-size: 10px; }
     .hero {
         min-height: 0;
-        background-position: center, center, 65% 44%;
     }
     .hero-inner { padding: 30px 0 44px; }
     .eyebrow { margin-bottom: 11px; font-size: 10px; }
