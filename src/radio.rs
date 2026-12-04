@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -16,7 +17,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    audio,
+    audio::{self, AudioLevels},
     inference::{Benchmark, Model, Worker, WorkerConfig},
 };
 
@@ -93,10 +94,16 @@ pub struct Segment {
     pub lyrics: Option<String>,
 }
 
+const MAX_LEVELS_HISTORY: usize = 160; // ~8 seconds at 50 ms per frame.
+const MAX_LISTENER_ORIGINS: usize = 64;
+
 pub struct Station {
     pub id: u64,
     pub cancelled: CancellationToken,
     audio: broadcast::Sender<Bytes>,
+    levels: watch::Sender<AudioLevels>,
+    levels_history: Mutex<VecDeque<AudioLevels>>,
+    listener_origins: Mutex<HashMap<String, u64>>,
     prompt: String,
     pub vocals: bool,
     lyric_language: LyricLanguage,
@@ -116,6 +123,7 @@ impl Station {
     ) -> (Arc<Self>, mpsc::Receiver<Segment>) {
         let (segments, queue) = mpsc::channel(2);
         let (audio, _) = broadcast::channel(256);
+        let (levels, _) = watch::channel(AudioLevels::default());
         let prompt = station_prompt(&genre).to_owned();
         let status = Mutex::new(StationStatus {
             id,
@@ -134,6 +142,9 @@ impl Station {
                 id,
                 cancelled,
                 audio,
+                levels,
+                levels_history: Mutex::new(VecDeque::with_capacity(MAX_LEVELS_HISTORY)),
+                listener_origins: Mutex::new(HashMap::new()),
                 prompt,
                 vocals,
                 lyric_language,
@@ -151,6 +162,51 @@ impl Station {
 
     pub fn send_audio(&self, bytes: Bytes) {
         let _ = self.audio.send(bytes);
+    }
+
+    pub fn send_levels(&self, levels: AudioLevels) {
+        {
+            let mut history = self.levels_history.lock().unwrap();
+            if history.len() >= MAX_LEVELS_HISTORY {
+                history.pop_front();
+            }
+            history.push_back(levels);
+        }
+        self.levels.send_replace(levels);
+    }
+
+    pub fn record_listener_origin(&self, token: &str) {
+        let origin_ms = self.levels.borrow().stream_ms;
+        let mut origins = self.listener_origins.lock().unwrap();
+        if origins.len() >= MAX_LISTENER_ORIGINS && !origins.contains_key(token) {
+            origins.clear();
+        }
+        origins.insert(token.to_owned(), origin_ms);
+    }
+
+    pub fn listener_origin(&self, token: &str) -> Option<u64> {
+        self.listener_origins.lock().unwrap().get(token).copied()
+    }
+
+    pub fn levels_snapshot(
+        &self,
+        token: Option<&str>,
+    ) -> (Option<u64>, Vec<AudioLevels>, watch::Receiver<AudioLevels>) {
+        let rx = self.levels.subscribe();
+        let origin_ms =
+            token.and_then(|key| self.listener_origins.lock().unwrap().get(key).copied());
+        let buffered = if let Some(origin) = origin_ms {
+            self.levels_history
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|frame| frame.stream_ms >= origin)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (origin_ms, buffered, rx)
     }
 
     pub fn set_current_lyrics(&self, lyrics: Option<String>) {

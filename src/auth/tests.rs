@@ -403,3 +403,57 @@ async fn city_3d_assets_require_auth_for_public_peers_and_serve_for_trusted() {
         );
     }
 }
+
+#[tokio::test]
+async fn levels_sse_requires_auth_for_public_peers_and_streams_for_trusted_and_authed() {
+    let radio = Arc::new(Radio::new(CancellationToken::new()));
+    radio.tune(
+        "Blade Runner Synthwave".to_owned(),
+        false,
+        crate::radio::LyricLanguage::English,
+        None,
+    );
+    let station_id = radio.station().unwrap().id;
+    let path = format!("/api/levels/{station_id}");
+    let app = router(radio, Auth::new(Some(PASSWORD)));
+
+    let public = send(&app, request(PUBLIC, Method::GET, &path), Body::empty()).await;
+    assert_eq!(public.status(), StatusCode::UNAUTHORIZED);
+
+    let trusted = send(
+        &app,
+        request("127.0.0.1:1234", Method::GET, &path),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(trusted.status(), StatusCode::OK);
+    assert!(
+        trusted.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+
+    let login = send(
+        &app,
+        json_login(PUBLIC),
+        format!(r#"{{"password":"{PASSWORD}"}}"#),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = session_cookie(&login).split(';').next().unwrap();
+
+    let authed = send(
+        &app,
+        request(PUBLIC, Method::GET, &path).header(header::COOKIE, cookie),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(authed.status(), StatusCode::OK);
+    assert!(
+        authed.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+}
