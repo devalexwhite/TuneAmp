@@ -16,7 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    audio,
+    audio::{self, AudioLevels},
     inference::{Benchmark, Model, Worker, WorkerConfig},
 };
 
@@ -97,6 +97,7 @@ pub struct Station {
     pub id: u64,
     pub cancelled: CancellationToken,
     audio: broadcast::Sender<Bytes>,
+    levels: watch::Sender<AudioLevels>,
     prompt: String,
     pub vocals: bool,
     lyric_language: LyricLanguage,
@@ -116,6 +117,7 @@ impl Station {
     ) -> (Arc<Self>, mpsc::Receiver<Segment>) {
         let (segments, queue) = mpsc::channel(2);
         let (audio, _) = broadcast::channel(256);
+        let (levels, _) = watch::channel(AudioLevels::default());
         let prompt = station_prompt(&genre).to_owned();
         let status = Mutex::new(StationStatus {
             id,
@@ -134,6 +136,7 @@ impl Station {
                 id,
                 cancelled,
                 audio,
+                levels,
                 prompt,
                 vocals,
                 lyric_language,
@@ -151,6 +154,14 @@ impl Station {
 
     pub fn send_audio(&self, bytes: Bytes) {
         let _ = self.audio.send(bytes);
+    }
+
+    pub fn send_levels(&self, levels: AudioLevels) {
+        let _ = self.levels.send(levels);
+    }
+
+    pub fn subscribe_levels(&self) -> watch::Receiver<AudioLevels> {
+        self.levels.subscribe()
     }
 
     pub fn set_current_lyrics(&self, lyrics: Option<String>) {

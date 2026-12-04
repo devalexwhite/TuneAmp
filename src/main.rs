@@ -17,7 +17,10 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Path, State},
     http::{StatusCode, header},
     middleware,
-    response::{Html, IntoResponse, Response},
+    response::{
+        Html, IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -148,6 +151,7 @@ fn router(radio: Arc<Radio>, auth: Arc<auth::Auth>) -> Router {
             post(tune).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/stream/{station_id}", get(stream).head(stream_headers))
+        .route("/api/levels/{station_id}", get(levels))
         .with_state(radio)
         .merge(auth::routes(auth.clone()))
         .layer(middleware::from_fn_with_state(auth, auth::gate))
@@ -293,6 +297,45 @@ async fn stream_headers(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok(STREAM_HEADERS)
+}
+
+async fn levels(
+    State(radio): State<Arc<Radio>>,
+    Path(station_id): Path<u64>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let station = radio
+        .station()
+        .filter(|station| station.id == station_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if station.cancelled.is_cancelled() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut rx = station.subscribe_levels();
+    let stream = async_stream::stream! {
+        let initial = *rx.borrow_and_update();
+        if let Ok(data) = serde_json::to_string(&initial) {
+            yield Ok::<_, Infallible>(Event::default().data(data));
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = station.cancelled.cancelled() => break,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let current = *rx.borrow_and_update();
+                    if let Ok(data) = serde_json::to_string(&current) {
+                        yield Ok::<_, Infallible>(Event::default().data(data));
+                    }
+                }
+            }
+        }
+    };
+    Ok((
+        [(header::CACHE_CONTROL, "no-store, no-transform")],
+        Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))),
+    ))
 }
 
 async fn shutdown_signal() {

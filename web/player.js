@@ -46,6 +46,15 @@ let spectrum;
 let animation = 0;
 let cityAudioTarget;
 const audioBands = { bass: 0, mid: 0, treble: 0 };
+const serverLevels = { low: 0, mid: 0, high: 0 };
+let serverLevelsAt = 0;
+let levelsSource = null;
+let levelsStationId = null;
+let lastAnalyserSignalAt = 0;
+let forceServerFallback = false;
+let activeAudioSource = "idle";
+const ANALYSER_SILENCE_FALLBACK_MS = 300;
+const SERVER_LEVELS_STALE_MS = 2500;
 const bandEdgesHz = [30, 240, 1950, 9600];
 const bandBoost = [1.12, 1.34, 2.10];
 const bandEdges = new Uint16Array(bandEdgesHz.length);
@@ -172,8 +181,42 @@ function setVolume() {
     else audio.volume = volume;
 }
 
+function closeLevelsStream() {
+    if (levelsSource) {
+        levelsSource.close();
+        levelsSource = null;
+    }
+    levelsStationId = null;
+    serverLevels.low = 0;
+    serverLevels.mid = 0;
+    serverLevels.high = 0;
+    serverLevelsAt = 0;
+}
+
+function openLevelsStream(stationId) {
+    if (typeof EventSource === "undefined" || stationId == null) return;
+    if (levelsSource && levelsStationId === stationId) return;
+    closeLevelsStream();
+    levelsStationId = stationId;
+    const source = new EventSource(`/api/levels/${stationId}`);
+    source.onmessage = (event) => {
+        if (source !== levelsSource) return;
+        try {
+            const data = JSON.parse(event.data);
+            serverLevels.low = Math.max(0, Math.min(1, Number(data.low) || 0));
+            serverLevels.mid = Math.max(0, Math.min(1, Number(data.mid) || 0));
+            serverLevels.high = Math.max(0, Math.min(1, Number(data.high) || 0));
+            serverLevelsAt = performance.now();
+        } catch {
+            // Ignore malformed telemetry frames.
+        }
+    };
+    levelsSource = source;
+}
+
 function disconnect(next = "idle") {
     playback = next;
+    closeLevelsStream();
     if (streamId !== null) {
         streamId = null;
         streamAttempt++;
@@ -194,6 +237,7 @@ function synchronize() {
         const attempt = ++streamAttempt;
         streamId = station.id;
         playback = "connecting";
+        openLevelsStream(station.id);
         audio.src = `/api/stream/${station.id}`;
         audio.play().catch(() => {
             if (streamAttempt !== attempt) return;
@@ -300,7 +344,7 @@ function updateSpectrumLayout() {
             }
         }
     }
-    drawSpectrum(playback === "playing" && audioContext?.state === "running");
+    drawSpectrum(activeAudioSource);
 }
 
 function readBand(band) {
@@ -311,18 +355,32 @@ function readBand(band) {
     return Math.min(1, Math.sqrt(sum / Math.max(end - first, 1)) / 255 * bandBoost[band]);
 }
 
-function drawSpectrum(live) {
+function drawSpectrum(mode) {
     if (!graph || spectrumWidth === 0) return;
+    const live = mode === "analyser" || mode === "server";
     graph.clearRect(0, 0, spectrumWidth, spectrumHeight);
     graph.fillStyle = live ? spectrumGradient : "#355754";
     const totalBars = spectrumBars * bandBoost.length;
     const step = spectrumWidth / totalBars;
+    const bandValues = [audioBands.bass, audioBands.mid, audioBands.treble];
+    const now = performance.now() * 0.004;
     for (let i = 0; i < totalBars; i++) {
         let strength = 0;
-        if (live) {
+        if (mode === "analyser" && spectrum) {
             let peak = 0;
             for (let bin = barStarts[i]; bin < barEnds[i]; bin++) peak = Math.max(peak, spectrum[bin]);
             strength = Math.min(1, peak / 255 * bandBoost[Math.floor(i / spectrumBars)]);
+        } else if (mode === "server") {
+            const bandIndex = Math.floor(i / spectrumBars);
+            const posInBand = (i % spectrumBars) / Math.max(1, spectrumBars - 1);
+            const base = bandValues[bandIndex];
+            const prev = bandValues[Math.max(0, bandIndex - 1)];
+            const next = bandValues[Math.min(2, bandIndex + 1)];
+            const blend = posInBand < 0.5
+                ? prev * (0.5 - posInBand) * 0.45 + base * (1 - (0.5 - posInBand) * 0.45)
+                : next * (posInBand - 0.5) * 0.45 + base * (1 - (posInBand - 0.5) * 0.45);
+            const contour = 0.78 + 0.22 * Math.sin(i * 1.15 + now + bandIndex * 1.7);
+            strength = Math.min(1, blend * contour);
         }
         const height = Math.max(2, strength * (spectrumHeight - 6));
         graph.fillRect(i * step, spectrumHeight - height, Math.max(1, step - 3), height);
@@ -332,22 +390,50 @@ function drawSpectrum(live) {
 function stopSpectrum() {
     cancelAnimationFrame(animation);
     animation = 0;
+    activeAudioSource = "idle";
     audioBands.bass = audioBands.mid = audioBands.treble = 0;
-    drawSpectrum(false);
+    drawSpectrum("idle");
 }
 
 function animateSpectrum() {
     connectCityAudio();
-    const live = audioContext?.state === "running";
-    if (live) {
+    const now = performance.now();
+    const analyserReady = !forceServerFallback && audioContext?.state === "running" && !!analyser && !!spectrum;
+    let analyserHasSignal = false;
+    if (analyserReady) {
         analyser.getByteFrequencyData(spectrum);
+        for (let i = 0; i < spectrum.length; i++) {
+            if (spectrum[i] > 0) {
+                analyserHasSignal = true;
+                lastAnalyserSignalAt = now;
+                break;
+            }
+        }
+    }
+    const serverFresh = serverLevelsAt > 0 && (now - serverLevelsAt) < SERVER_LEVELS_STALE_MS;
+    const analyserRecentlyActive = analyserReady && (analyserHasSignal || (now - lastAnalyserSignalAt) < ANALYSER_SILENCE_FALLBACK_MS);
+
+    if (analyserRecentlyActive && analyserHasSignal) {
+        activeAudioSource = "analyser";
+        audioBands.bass = readBand(0);
+        audioBands.mid = readBand(1);
+        audioBands.treble = readBand(2);
+    } else if (serverFresh) {
+        activeAudioSource = "server";
+        const smooth = 0.28;
+        audioBands.bass += (serverLevels.low - audioBands.bass) * smooth;
+        audioBands.mid += (serverLevels.mid - audioBands.mid) * smooth;
+        audioBands.treble += (serverLevels.high - audioBands.treble) * smooth;
+    } else if (analyserRecentlyActive) {
+        activeAudioSource = "analyser";
         audioBands.bass = readBand(0);
         audioBands.mid = readBand(1);
         audioBands.treble = readBand(2);
     } else {
+        activeAudioSource = "idle";
         audioBands.bass = audioBands.mid = audioBands.treble = 0;
     }
-    drawSpectrum(live);
+    drawSpectrum(activeAudioSource);
     animation = requestAnimationFrame(animateSpectrum);
 }
 
@@ -387,11 +473,16 @@ play.addEventListener("click", () => {
     synchronize();
 });
 level.addEventListener("input", setVolume);
+for (const gestureEvent of ["pointerdown", "keydown"]) {
+    document.addEventListener(gestureEvent, resumeAudioContext, { passive: true });
+}
+audio.addEventListener("play", resumeAudioContext);
 audio.addEventListener("playing", () => {
     if (streamId === null) return;
     playback = "playing";
     connectCityAudio();
     resumeAudioContext();
+    openLevelsStream(streamId);
     startSpectrum();
     render();
 });
@@ -481,6 +572,24 @@ document.addEventListener("keydown", (event) => {
         setFocusMode(!active);
     }
 });
+
+window.TuneAmpPlayer = {
+    getAudioState() {
+        return {
+            playback,
+            source: activeAudioSource,
+            audioContextState: audioContext?.state ?? "none",
+            bands: { ...audioBands },
+            serverLevels: { ...serverLevels },
+            serverLevelsFresh: serverLevelsAt > 0 && (performance.now() - serverLevelsAt) < SERVER_LEVELS_STALE_MS,
+            forceServerFallback,
+        };
+    },
+    setForceServerFallback(enabled) {
+        forceServerFallback = Boolean(enabled);
+        if (forceServerFallback) lastAnalyserSignalAt = 0;
+    },
+};
 
 new ResizeObserver(updateSpectrumLayout).observe(canvas);
 window.addEventListener("resize", updateSpectrumLayout);

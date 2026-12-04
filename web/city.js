@@ -1082,6 +1082,7 @@ function createPedestrianModel() {
 }
 
 function reactBuildingWindows(material, bands) {
+    material.customProgramCacheKey = () => "tuneamp-building-windows-v2";
     material.onBeforeCompile = (shader) => {
         shader.uniforms.windowBands = bands;
         shader.vertexShader = shader.vertexShader
@@ -1104,16 +1105,16 @@ function reactBuildingWindows(material, bands) {
             .replace("#include <emissivemap_fragment>", `
                 #include <emissivemap_fragment>
                 float tier = floor(vEmissiveMapUv.y * 16.0);
-                float phase = tier * 0.36 + windowBuilding * 6.28;
+                float phase = tier * 0.42 + windowBuilding * 6.28318;
                 vec3 weights = pow(0.5 + 0.5 * cos(phase + vec3(0.0, 2.0944, 4.1888)), vec3(2.0));
                 vec3 pulse = windowBands * weights;
                 float energy = dot(pulse, vec3(1.0));
-                vec3 amber = vec3(1.42, 0.67, 0.21);
-                vec3 cyan  = vec3(0.13, 0.90, 1.15);
-                vec3 neon  = vec3(1.18, 0.38, 0.89);
+                vec3 amber = vec3(1.65, 0.72, 0.16);
+                vec3 cyan  = vec3(0.10, 1.15, 1.45);
+                vec3 neon  = vec3(1.48, 0.34, 1.18);
                 vec3 tint = pulse.x * amber + pulse.y * cyan + pulse.z * neon;
                 float lit = dot(totalEmissiveRadiance, vec3(0.30, 0.50, 0.20));
-                totalEmissiveRadiance = totalEmissiveRadiance * (1.0 + energy * 0.42) + lit * tint * 0.78;
+                totalEmissiveRadiance = totalEmissiveRadiance * (1.0 + energy * 1.15) + lit * tint * 1.85;
             `);
     };
 }

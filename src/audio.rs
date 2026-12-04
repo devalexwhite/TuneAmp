@@ -1,7 +1,8 @@
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::{f32::consts::PI, process::Stdio, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use axum::body::Bytes;
+use serde::Serialize;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, Command},
@@ -20,6 +21,126 @@ const CHUNK_FRAMES: usize = SAMPLE_RATE / 10;
 const CHUNK_BYTES: usize = CHUNK_FRAMES * FRAME_BYTES;
 const METER_BYTES: usize = SAMPLE_RATE / 20 * FRAME_BYTES;
 const QUIET_POWER: f32 = 0.00004; // Approximately -44 dBFS RMS.
+const TELEMETRY_BYTES: usize = METER_BYTES; // 50 ms slices (20 Hz).
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
+pub struct AudioLevels {
+    pub low: f32,
+    pub mid: f32,
+    pub high: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn lowpass(cutoff_hz: f32, sample_rate: f32) -> Self {
+        let w0 = 2.0 * PI * cutoff_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w0) * 0.5) / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: ((1.0 - cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn highpass(cutoff_hz: f32, sample_rate: f32) -> Self {
+        let w0 = 2.0 * PI * cutoff_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) * 0.5) / a0,
+            b1: -(1.0 + cos_w0) / a0,
+            b2: ((1.0 + cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+pub struct BandMeter {
+    low_lp1: Biquad,
+    low_lp2: Biquad,
+    mid_hp: Biquad,
+    mid_lp: Biquad,
+    high_hp1: Biquad,
+    high_hp2: Biquad,
+}
+
+impl Default for BandMeter {
+    fn default() -> Self {
+        let sr = SAMPLE_RATE as f32;
+        Self {
+            low_lp1: Biquad::lowpass(250.0, sr),
+            low_lp2: Biquad::lowpass(250.0, sr),
+            mid_hp: Biquad::highpass(250.0, sr),
+            mid_lp: Biquad::lowpass(2000.0, sr),
+            high_hp1: Biquad::highpass(2000.0, sr),
+            high_hp2: Biquad::highpass(2000.0, sr),
+        }
+    }
+}
+
+impl BandMeter {
+    pub fn analyze_pcm(&mut self, pcm: &[u8]) -> AudioLevels {
+        let (frames, _) = pcm.as_chunks::<FRAME_BYTES>();
+        if frames.is_empty() {
+            return AudioLevels::default();
+        }
+        let mut low_sq = 0.0_f64;
+        let mut mid_sq = 0.0_f64;
+        let mut high_sq = 0.0_f64;
+        for frame in frames {
+            let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+            let mono = 0.5 * (left + right);
+            let low = self.low_lp2.process(self.low_lp1.process(mono));
+            let mid = self.mid_lp.process(self.mid_hp.process(mono));
+            let high = self.high_hp2.process(self.high_hp1.process(mono));
+            low_sq += f64::from(low) * f64::from(low);
+            mid_sq += f64::from(mid) * f64::from(mid);
+            high_sq += f64::from(high) * f64::from(high);
+        }
+        let n = frames.len() as f64;
+        AudioLevels {
+            low: rms_to_level((low_sq / n).sqrt() as f32),
+            mid: rms_to_level((mid_sq / n).sqrt() as f32),
+            high: rms_to_level((high_sq / n).sqrt() as f32),
+        }
+    }
+}
+
+fn rms_to_level(rms: f32) -> f32 {
+    if rms <= 1e-4 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db + 48.0) / 42.0).clamp(0.0, 1.0)
+}
 
 pub fn prepare_clip(pcm: &mut Vec<u8>, vocals: bool) -> Result<()> {
     // Use the meter to reject silent clips, but preserve quiet vocal phrases.
@@ -135,6 +256,7 @@ async fn mix(
     let mut writer = PacedInput {
         input,
         deadline: Instant::now(),
+        meter: BandMeter::default(),
     };
     if !station.vocals {
         let fade_in = &mut current.pcm[..CHUNK_BYTES * 3];
@@ -145,10 +267,10 @@ async fn mix(
     station.set_phase(Phase::Live);
     if station.vocals {
         // Encoder and decoder priming happens ahead of the cleaned vocal clip.
-        writer.send(&[0; CHUNK_BYTES]).await?;
+        writer.send(station, &[0; CHUNK_BYTES]).await?;
     }
     writer
-        .send(&current.pcm[..current.pcm.len() - FADE_BYTES])
+        .send(station, &current.pcm[..current.pcm.len() - FADE_BYTES])
         .await?;
 
     let mut transition = vec![0; FADE_BYTES];
@@ -159,7 +281,7 @@ async fn mix(
             // can contain the first syllable and must be played at full gain.
             transition.fill(0);
             crossfade(tail, &mut transition);
-            writer.send(&transition).await?;
+            writer.send(station, &transition).await?;
             silent_prefix(&next.pcm[..FADE_BYTES])
         } else {
             crossfade(tail, &mut next.pcm[..FADE_BYTES]);
@@ -168,12 +290,13 @@ async fn mix(
         station.set_current_lyrics(next.lyrics.clone());
         station.note_transition();
         writer
-            .send(&next.pcm[overlap..next.pcm.len() - FADE_BYTES])
+            .send(station, &next.pcm[overlap..next.pcm.len() - FADE_BYTES])
             .await?;
         current = next;
         next = match queue.try_recv() {
             Ok(segment) => segment,
             Err(mpsc::error::TryRecvError::Empty) => {
+                station.send_levels(AudioLevels::default());
                 station.set_phase(Phase::Buffering);
                 tracing::warn!(station = station.id, "broadcast waiting for audio");
                 let segment = queue.recv().await.context("station queue closed")?;
@@ -203,14 +326,16 @@ fn silent_prefix(pcm: &[u8]) -> usize {
 struct PacedInput {
     input: ChildStdin,
     deadline: Instant,
+    meter: BandMeter,
 }
 
 impl PacedInput {
-    async fn send(&mut self, pcm: &[u8]) -> Result<()> {
+    async fn send(&mut self, station: &Station, pcm: &[u8]) -> Result<()> {
         // Restart pacing after a stall instead of sending an accumulated burst.
         self.deadline = self.deadline.max(Instant::now());
-        for chunk in pcm.chunks(CHUNK_BYTES) {
+        for chunk in pcm.chunks(TELEMETRY_BYTES) {
             sleep_until(self.deadline).await;
+            station.send_levels(self.meter.analyze_pcm(chunk));
             self.input.write_all(chunk).await?;
             let frames = chunk.len() / FRAME_BYTES;
             self.deadline += Duration::from_secs_f64(frames as f64 / SAMPLE_RATE as f64);
@@ -291,5 +416,53 @@ mod tests {
         assert_eq!(clip, original);
         assert_eq!(silent_prefix(&clip), 2 * METER_BYTES);
         assert_eq!(silent_prefix(&clip[2 * METER_BYTES..]), 0);
+    }
+
+    fn sine_pcm(freq_hz: f32, amplitude: f32, frames: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(frames * FRAME_BYTES);
+        for i in 0..frames {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let sample = (2.0 * PI * freq_hz * t).sin() * amplitude;
+            let bytes = sample.to_le_bytes();
+            out.extend_from_slice(&bytes);
+            out.extend_from_slice(&bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn band_meter_separates_low_mid_high_sines_and_silence() {
+        let frames = SAMPLE_RATE / 10; // 100 ms so biquad settles cleanly
+
+        let mut silence_meter = BandMeter::default();
+        let silence = silence_meter.analyze_pcm(&vec![0; frames * FRAME_BYTES]);
+        assert_eq!(silence, AudioLevels::default());
+
+        let mut low_meter = BandMeter::default();
+        let low_pcm = sine_pcm(100.0, 0.5, frames);
+        let low = low_meter.analyze_pcm(&low_pcm);
+        assert!(low.low > 0.6, "expected strong low band, got {low:?}");
+        assert!(
+            low.low > low.high + 0.4,
+            "expected low >> high for 100 Hz sine, got {low:?}"
+        );
+
+        let mut mid_meter = BandMeter::default();
+        let mid_pcm = sine_pcm(1000.0, 0.5, frames);
+        let mid = mid_meter.analyze_pcm(&mid_pcm);
+        assert!(mid.mid > 0.6, "expected strong mid band, got {mid:?}");
+        assert!(
+            mid.mid > mid.low + 0.3 && mid.mid > mid.high + 0.3,
+            "expected mid dominant for 1000 Hz sine, got {mid:?}"
+        );
+
+        let mut high_meter = BandMeter::default();
+        let high_pcm = sine_pcm(5000.0, 0.5, frames);
+        let high = high_meter.analyze_pcm(&high_pcm);
+        assert!(high.high > 0.6, "expected strong high band, got {high:?}");
+        assert!(
+            high.high > high.low + 0.4,
+            "expected high >> low for 5000 Hz sine, got {high:?}"
+        );
     }
 }
