@@ -998,6 +998,13 @@ function initCity() {
     let manualMetrics = null;
     const smoothAudio = { bass: 0, mid: 0, treble: 0 };
 
+    function avgFreqBins(start, end) {
+        const hi = Math.min(end, freqBins.length);
+        let sum = 0;
+        for (let i = start; i < hi; i++) sum += freqBins[i];
+        return hi > start ? sum / ((hi - start) * 255) : 0;
+    }
+
     function sampleAudio(dt) {
         let targetBass = 0;
         let targetMid = 0;
@@ -1013,15 +1020,9 @@ function initCity() {
             }
             analyserNode.getByteFrequencyData(freqBins);
 
-            const avg = (start, end) => {
-                const hi = Math.min(end, freqBins.length);
-                let sum = 0;
-                for (let i = start; i < hi; i++) sum += freqBins[i];
-                return hi > start ? sum / ((hi - start) * 255) : 0;
-            };
-            targetBass = avg(1, 12);
-            targetMid = avg(12, 76);
-            targetTreble = avg(76, 220);
+            targetBass = avgFreqBins(1, 12);
+            targetMid = avgFreqBins(12, 76);
+            targetTreble = avgFreqBins(76, 220);
         }
 
         const alphaBass = 1 - Math.exp(-dt * 4.0);
