@@ -15,6 +15,8 @@ const play = byId("play");
 const level = byId("level");
 const canvas = byId("spectrum");
 const graph = canvas.getContext("2d");
+const focusToggle = byId("focus-toggle");
+const focusRestore = byId("focus-restore");
 
 let status;
 let revision = 0;
@@ -113,6 +115,12 @@ function render() {
     form.querySelector('button[type="submit"]').disabled = tuning;
 }
 
+function connectCityAudio() {
+    if (analyser && window.TuneAmpCity?.setAudioSource) {
+        window.TuneAmpCity.setAudioSource(analyser, () => playback === "playing");
+    }
+}
+
 function setupAudio() {
     const AudioContext = window.AudioContext ?? window.webkitAudioContext;
     if (!AudioContext) return;
@@ -127,6 +135,7 @@ function setupAudio() {
         analyser.connect(gain).connect(audioContext.destination);
         setVolume();
     }
+    connectCityAudio();
     // A browser may require this to happen during the input event.
     audioContext.resume().catch(() => {});
 }
@@ -306,6 +315,7 @@ level.addEventListener("input", setVolume);
 audio.addEventListener("playing", () => {
     if (streamId === null) return;
     playback = "playing";
+    connectCityAudio();
     if (!animation) animate();
     render();
 });
@@ -322,6 +332,75 @@ for (const event of ["ended", "error"]) {
         render();
     });
 }
+const concealedRegions = [document.querySelector(".masthead"), document.querySelector("main")].filter(Boolean);
+let lastFocusedBeforeFocusMode = null;
+
+function setFocusMode(active) {
+    const currentlyActive = document.body.classList.contains("focus-mode");
+    if (active === currentlyActive) return;
+
+    if (active) {
+        const activeEl = document.activeElement;
+        lastFocusedBeforeFocusMode =
+            activeEl && activeEl !== document.body && activeEl !== focusRestore ? activeEl : focusToggle;
+    }
+
+    document.body.classList.toggle("focus-mode", active);
+    for (const region of concealedRegions) {
+        region.inert = active;
+        if (active) region.setAttribute("aria-hidden", "true");
+        else region.removeAttribute("aria-hidden");
+    }
+    if (focusToggle) focusToggle.setAttribute("aria-pressed", String(active));
+    if (focusRestore) focusRestore.hidden = !active;
+
+    if (active) {
+        if (focusRestore) focusRestore.focus();
+    } else {
+        const target =
+            lastFocusedBeforeFocusMode && lastFocusedBeforeFocusMode.isConnected
+                ? lastFocusedBeforeFocusMode
+                : focusToggle;
+        lastFocusedBeforeFocusMode = null;
+        if (target && typeof target.focus === "function") target.focus();
+        if (document.activeElement !== target && focusToggle && typeof focusToggle.focus === "function") {
+            focusToggle.focus();
+        }
+    }
+}
+
+if (focusToggle) {
+    focusToggle.addEventListener("click", () => {
+        setFocusMode(!document.body.classList.contains("focus-mode"));
+    });
+}
+if (focusRestore) {
+    focusRestore.addEventListener("click", () => {
+        setFocusMode(false);
+    });
+}
+document.addEventListener("keydown", (event) => {
+    const active = document.body.classList.contains("focus-mode");
+    if (event.key === "Escape" && active) {
+        event.preventDefault();
+        setFocusMode(false);
+        return;
+    }
+    if (
+        (event.key === "h" || event.key === "H") &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey
+    ) {
+        const tag = event.target?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) {
+            return;
+        }
+        event.preventDefault();
+        setFocusMode(!active);
+    }
+});
+
 new ResizeObserver(drawSpectrum).observe(canvas);
 setVolume();
 poll();

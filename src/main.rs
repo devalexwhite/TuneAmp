@@ -121,6 +121,24 @@ fn router(radio: Arc<Radio>, auth: Arc<auth::Auth>) -> Router {
             }),
         )
         .route(
+            "/city.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../web/city.js"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/three.module.min.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../web/vendor/three.module.min.js"),
+                )
+            }),
+        )
+        .route(
             "/city.webp",
             get(|| async { asset("image/webp", include_bytes!("../web/city.webp")) }),
         )

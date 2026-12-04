@@ -197,7 +197,12 @@ async fn public_request(credentials: &Credentials, request: Request, next: Next)
         next.run(request).await
     } else if is_api(path) {
         json_error(StatusCode::UNAUTHORIZED, "Sign in to access TuneAmp.")
-    } else if reading && path != "/player.js" && path != "/stream" && !path.starts_with("/stream/")
+    } else if reading
+        && !matches!(
+            path,
+            "/player.js" | "/city.js" | "/vendor/three.module.min.js" | "/stream"
+        )
+        && !path.starts_with("/stream/")
     {
         login_page(StatusCode::OK, None)
     } else {
