@@ -44,6 +44,17 @@ let analyser;
 let gain;
 let spectrum;
 let animation = 0;
+let cityAudioTarget;
+const audioBands = { bass: 0, mid: 0, treble: 0 };
+const bandEdgesHz = [30, 240, 1950, 9600];
+const bandBoost = [1.12, 1.34, 2.10];
+const bandEdges = new Uint16Array(bandEdgesHz.length);
+let spectrumWidth = 0;
+let spectrumHeight = 0;
+let spectrumGradient;
+let spectrumBars = 0;
+const barStarts = [];
+const barEnds = [];
 
 function render() {
     const station = status?.station;
@@ -116,8 +127,17 @@ function render() {
 }
 
 function connectCityAudio() {
-    if (analyser && window.TuneAmpCity?.setAudioSource) {
-        window.TuneAmpCity.setAudioSource(analyser, () => playback === "playing");
+    const city = window.TuneAmpCity;
+    if (city && city !== cityAudioTarget) {
+        city.setAudioSource(audioBands);
+        cityAudioTarget = city;
+    }
+}
+
+function resumeAudioContext() {
+    if (audioContext && audioContext.state !== "running") {
+        // Request resume within Tune or Play's input event, before the async stream lookup.
+        audioContext.resume().catch(() => {});
     }
 }
 
@@ -128,16 +148,22 @@ function setupAudio() {
         audioContext = new AudioContext();
         analyser = audioContext.createAnalyser();
         analyser.fftSize = 2048;
-        analyser.smoothingTimeConstant = 0.78;
+        analyser.smoothingTimeConstant = 0.67;
         spectrum = new Uint8Array(analyser.frequencyBinCount);
         gain = audioContext.createGain();
+        // Keep one source attached to the same-origin media element across retunes and pauses.
         audioContext.createMediaElementSource(audio).connect(analyser);
         analyser.connect(gain).connect(audioContext.destination);
+        audio.volume = 1;
+        const hzPerBin = audioContext.sampleRate / analyser.fftSize;
+        for (let i = 0; i < bandEdges.length; i++) {
+            bandEdges[i] = Math.min(spectrum.length, Math.ceil(bandEdgesHz[i] / hzPerBin));
+        }
+        updateSpectrumLayout();
         setVolume();
     }
     connectCityAudio();
-    // A browser may require this to happen during the input event.
-    audioContext.resume().catch(() => {});
+    resumeAudioContext();
 }
 
 function setVolume() {
@@ -155,9 +181,7 @@ function disconnect(next = "idle") {
         audio.removeAttribute("src");
         audio.load();
     }
-    cancelAnimationFrame(animation);
-    animation = 0;
-    drawSpectrum();
+    stopSpectrum();
 }
 
 function synchronize() {
@@ -244,10 +268,10 @@ async function tune() {
     }
 }
 
-function drawSpectrum() {
+function updateSpectrumLayout() {
     if (!graph) return;
     const { width, height } = canvas.getBoundingClientRect();
-    const ratio = window.devicePixelRatio || 1;
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
     const pixelWidth = Math.round(width * ratio);
     const pixelHeight = Math.round(height * ratio);
     if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
@@ -255,31 +279,82 @@ function drawSpectrum() {
         canvas.height = pixelHeight;
     }
     graph.setTransform(ratio, 0, 0, ratio, 0, 0);
-    graph.clearRect(0, 0, width, height);
-    const live = playback === "playing" && analyser;
-    if (live) analyser.getByteFrequencyData(spectrum);
-    const bars = Math.max(16, Math.floor(width / 8));
-    const step = width / bars;
-    const colors = graph.createLinearGradient(0, height, 0, 0);
-    colors.addColorStop(0, "#468b81");
-    colors.addColorStop(0.58, "#8bd6c3");
-    colors.addColorStop(1, "#ffb775");
-    graph.fillStyle = live ? colors : "#355754";
-    for (let index = 0; index < bars; index++) {
-        const start = Math.floor(1.2 * 480 ** (index / bars));
-        const end = Math.max(start + 1, Math.floor(1.2 * 480 ** ((index + 1) / bars)));
-        let peak = 0;
-        for (let bin = start; live && bin < end; bin++) {
-            peak = Math.max(peak, spectrum[bin]);
+    spectrumWidth = width;
+    spectrumHeight = height;
+    spectrumBars = Math.max(6, Math.floor(width / 24));
+    spectrumGradient = graph.createLinearGradient(0, height, 0, 0);
+    spectrumGradient.addColorStop(0, "#468b81");
+    spectrumGradient.addColorStop(0.58, "#8bd6c3");
+    spectrumGradient.addColorStop(1, "#ffb775");
+    if (spectrum) {
+        const hzPerBin = audioContext.sampleRate / analyser.fftSize;
+        for (let band = 0; band < bandBoost.length; band++) {
+            const low = bandEdgesHz[band];
+            const frequencyRatio = bandEdgesHz[band + 1] / low;
+            for (let i = 0; i < spectrumBars; i++) {
+                const index = band * spectrumBars + i;
+                const first = Math.floor(low * frequencyRatio ** (i / spectrumBars) / hzPerBin);
+                const last = Math.floor(low * frequencyRatio ** ((i + 1) / spectrumBars) / hzPerBin);
+                barStarts[index] = Math.max(1, first);
+                barEnds[index] = Math.min(spectrum.length, Math.max(barStarts[index] + 1, last));
+            }
         }
-        const top = live ? Math.max(2, peak / 255 * (height - 6)) : 2;
-        graph.fillRect(index * step, height - top, Math.max(1, step - 3), top);
+    }
+    drawSpectrum(playback === "playing" && audioContext?.state === "running");
+}
+
+function readBand(band) {
+    let sum = 0;
+    const first = bandEdges[band];
+    const end = bandEdges[band + 1];
+    for (let i = first; i < end; i++) sum += spectrum[i] * spectrum[i];
+    return Math.min(1, Math.sqrt(sum / Math.max(end - first, 1)) / 255 * bandBoost[band]);
+}
+
+function drawSpectrum(live) {
+    if (!graph || spectrumWidth === 0) return;
+    graph.clearRect(0, 0, spectrumWidth, spectrumHeight);
+    graph.fillStyle = live ? spectrumGradient : "#355754";
+    const totalBars = spectrumBars * bandBoost.length;
+    const step = spectrumWidth / totalBars;
+    for (let i = 0; i < totalBars; i++) {
+        let strength = 0;
+        if (live) {
+            let peak = 0;
+            for (let bin = barStarts[i]; bin < barEnds[i]; bin++) peak = Math.max(peak, spectrum[bin]);
+            strength = Math.min(1, peak / 255 * bandBoost[Math.floor(i / spectrumBars)]);
+        }
+        const height = Math.max(2, strength * (spectrumHeight - 6));
+        graph.fillRect(i * step, spectrumHeight - height, Math.max(1, step - 3), height);
     }
 }
 
-function animate() {
-    drawSpectrum();
-    animation = playback === "playing" ? requestAnimationFrame(animate) : 0;
+function stopSpectrum() {
+    cancelAnimationFrame(animation);
+    animation = 0;
+    audioBands.bass = audioBands.mid = audioBands.treble = 0;
+    drawSpectrum(false);
+}
+
+function animateSpectrum() {
+    connectCityAudio();
+    const live = audioContext?.state === "running";
+    if (live) {
+        analyser.getByteFrequencyData(spectrum);
+        audioBands.bass = readBand(0);
+        audioBands.mid = readBand(1);
+        audioBands.treble = readBand(2);
+    } else {
+        audioBands.bass = audioBands.mid = audioBands.treble = 0;
+    }
+    drawSpectrum(live);
+    animation = requestAnimationFrame(animateSpectrum);
+}
+
+function startSpectrum() {
+    if (!animation && !document.hidden && playback === "playing") {
+        animation = requestAnimationFrame(animateSpectrum);
+    }
 }
 
 form.addEventListener("submit", (event) => {
@@ -316,13 +391,19 @@ audio.addEventListener("playing", () => {
     if (streamId === null) return;
     playback = "playing";
     connectCityAudio();
-    if (!animation) animate();
+    resumeAudioContext();
+    startSpectrum();
     render();
 });
 audio.addEventListener("waiting", () => {
     if (streamId === null) return;
     playback = "connecting";
+    stopSpectrum();
     render();
+});
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopSpectrum();
+    else startSpectrum();
 });
 for (const event of ["ended", "error"]) {
     audio.addEventListener(event, () => {
@@ -401,6 +482,7 @@ document.addEventListener("keydown", (event) => {
     }
 });
 
-new ResizeObserver(drawSpectrum).observe(canvas);
+new ResizeObserver(updateSpectrumLayout).observe(canvas);
+window.addEventListener("resize", updateSpectrumLayout);
 setVolume();
 poll();
