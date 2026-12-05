@@ -393,5 +393,33 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(dj_script, "DJ: Welcome back to the late-night frequency.")
 
 
+class TestVocalPromptSanitization(unittest.TestCase):
+    def test_strips_explicit_anti_vocal_phrases(self):
+        self.assertEqual(
+            worker._sanitize_vocal_prompt("Instrumental Lo-Fi Rain, no vocals"),
+            "Lo-Fi Rain",
+        )
+        self.assertEqual(
+            worker._sanitize_vocal_prompt("dark synthwave without vocals, instrumental only"),
+            "dark synthwave",
+        )
+        self.assertEqual(
+            worker._sanitize_vocal_prompt("non-vocal ambient"),
+            "ambient",
+        )
+
+    def test_preserves_normal_genre_prompts(self):
+        self.assertEqual(
+            worker._sanitize_vocal_prompt("Blade Runner Synthwave"),
+            "Blade Runner Synthwave",
+        )
+
+    def test_falls_back_when_prompt_is_only_anti_vocal(self):
+        self.assertEqual(
+            worker._sanitize_vocal_prompt("instrumental only, no vocals"),
+            "melodic pop",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

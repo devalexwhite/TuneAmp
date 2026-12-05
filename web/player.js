@@ -26,6 +26,7 @@ let status;
 let revision = 0;
 let tuning = false;
 let vocalsEnabled = false;
+let syncedStationId = null;
 const DEFAULT_DJ_FREQUENCY = 3;
 const DJ_SONG_RANGES = ["30–40", "20–30", "10–20", "6–10", "3–5"];
 const djDraft = { enabled: false, frequency: DEFAULT_DJ_FREQUENCY };
@@ -97,6 +98,29 @@ function renderDjFrequency(frequency) {
     djFrequencyCadence.textContent = cadence;
 }
 
+function applyVocalsUi() {
+    vocalsToggle.setAttribute("aria-checked", String(vocalsEnabled));
+    vocalsControl.dataset.vocals = String(vocalsEnabled);
+    vocalsHint.textContent = vocalsEnabled ? "Vocals · 48s tracks" : "Instrumental";
+    themeField.hidden = !vocalsEnabled;
+    for (const input of langInputs) {
+        input.checked = input.value === lyricLanguage;
+    }
+}
+
+function syncVocalsFromStation(station) {
+    if (!station || station.id === syncedStationId) return;
+    syncedStationId = station.id;
+    vocalsEnabled = Boolean(station.vocals);
+    if (station.lyric_language && LANGUAGE_LABELS[station.lyric_language]) {
+        lyricLanguage = station.lyric_language;
+    }
+    if (!genre.value.trim() && station.genre) {
+        genre.value = station.genre;
+    }
+    applyVocalsUi();
+}
+
 function render() {
     const station = status?.station;
     const worker = status?.worker;
@@ -105,6 +129,7 @@ function render() {
     const transcript = station?.dj_transcript ?? "";
     const editing = tuning || djUpdate !== null;
     const dj = djSettings();
+    vocalsToggle.disabled = editing;
     djToggle.disabled = editing;
     djToggle.setAttribute("aria-checked", String(dj.enabled));
     djFrequencyControl.hidden = !dj.enabled;
@@ -354,6 +379,7 @@ async function poll() {
             reachable = true;
             if (updated.station?.id !== status?.station?.id) djFrequencyPreview = null;
             status = updated;
+            syncVocalsFromStation(updated.station);
             synchronize();
         }
     } catch {
@@ -398,6 +424,7 @@ async function tune() {
             throw new Error(response.status === 400 ? await response.text() : "Unable to tune. Try again.");
         }
         status = await response.json();
+        syncedStationId = status?.station?.id ?? null;
         reachable = true;
     } catch (failure) {
         wantsAudio = false;
@@ -587,12 +614,17 @@ form.addEventListener("submit", (event) => {
     tune();
 });
 vocalsToggle.addEventListener("click", () => {
+    if (tuning || djUpdate) return;
     vocalsEnabled = !vocalsEnabled;
-    vocalsToggle.setAttribute("aria-checked", String(vocalsEnabled));
-    vocalsControl.dataset.vocals = String(vocalsEnabled);
-    vocalsHint.textContent = vocalsEnabled ? "Vocals · 48s tracks" : "Instrumental";
-    themeField.hidden = !vocalsEnabled;
-    if (vocalsEnabled) lyricTheme.focus();
+    applyVocalsUi();
+    if (status?.station) {
+        if (!genre.value.trim() && status.station.genre) {
+            genre.value = status.station.genre;
+        }
+        tune();
+    } else if (vocalsEnabled) {
+        lyricTheme.focus();
+    }
 });
 djToggle.addEventListener("click", () => {
     if (!tuning && !djUpdate) changeDj({ enabled: !djSettings().enabled });
@@ -613,7 +645,14 @@ djFrequency.addEventListener("pointercancel", () => {
 });
 for (const input of langInputs) {
     input.addEventListener("change", () => {
-        if (input.checked) lyricLanguage = input.value;
+        if (!input.checked) return;
+        lyricLanguage = input.value;
+        if (status?.station?.vocals && vocalsEnabled && status.station.lyric_language !== lyricLanguage && !tuning && !djUpdate) {
+            if (!genre.value.trim() && status.station.genre) {
+                genre.value = status.station.genre;
+            }
+            tune();
+        }
     });
 }
 for (const pill of pills) {

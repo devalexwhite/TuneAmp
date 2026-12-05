@@ -129,6 +129,18 @@ _KANA_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^|]*\|>")
 _BRACKETED_HEADING_RE = re.compile(r"^\s*[\[【(（][^\[\]【】()（）]{1,32}[\]】)）]\s*[:：]?\s*$")
+_ANTI_VOCAL_RE = re.compile(
+    r"\b(?:no\s+vocals?|without\s+vocals?|non[- ]vocal|instrumental(?:\s+only)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_vocal_prompt(prompt: str) -> str:
+    """Strip explicit instrumental/no-vocal cues when Vocal Radio Mode is enabled."""
+    cleaned = _ANTI_VOCAL_RE.sub(" ", str(prompt or ""))
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-")
+    return cleaned or "melodic pop"
 
 
 def _sanitize_user_text(text: str | None, tokenizer=None) -> str:
@@ -858,12 +870,13 @@ def generate(
     lyric_seconds = None
     vocal_language = "en"
     if vocals:
-        lyrics, lyric_seconds = lyric_gen.generate(torch, prompt, lyric_theme, lang)
+        vocal_prompt = _sanitize_vocal_prompt(prompt)
+        lyrics, lyric_seconds = lyric_gen.generate(torch, vocal_prompt, lyric_theme, lang)
         vocal_language = lang_cfg["vocal_language"]
         full_prompt = (
             f"Vocal-forward song {lang_cfg['prompt_cue']}, "
             f"clear expressive lead vocals entering early, well-enunciated singing, "
-            f"{prompt}."
+            f"{vocal_prompt}."
         )
     else:
         full_prompt = f"{prompt}. Instrumental music, no vocals."
