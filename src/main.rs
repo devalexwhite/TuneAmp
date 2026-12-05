@@ -1,5 +1,6 @@
 mod audio;
 mod auth;
+mod dj;
 mod inference;
 mod radio;
 
@@ -21,7 +22,7 @@ use axum::{
         Html, IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, signal};
@@ -159,6 +160,10 @@ fn router(radio: Arc<Radio>, auth: Arc<auth::Auth>) -> Router {
             "/api/station",
             post(tune).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/api/station/{station_id}/dj",
+            put(set_dj).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/stream/{station_id}", get(stream).head(stream_headers))
         .route("/api/levels/{station_id}", get(levels))
         .with_state(radio)
@@ -209,6 +214,8 @@ struct TuneRequest {
     lyric_theme: Option<String>,
     #[serde(default)]
     lyric_language: RawLyricLanguage,
+    #[serde(default)]
+    radio_dj: bool,
 }
 
 async fn tune(
@@ -266,8 +273,25 @@ async fn tune(
             request.vocals,
             lyric_language,
             lyric_theme,
+            request.radio_dj,
         )),
     ))
+}
+
+#[derive(Deserialize)]
+struct DjSetting {
+    enabled: bool,
+}
+
+async fn set_dj(
+    State(radio): State<Arc<Radio>>,
+    Path(id): Path<u64>,
+    Json(setting): Json<DjSetting>,
+) -> Result<Json<Status>, StatusCode> {
+    radio
+        .set_dj(id, setting.enabled)
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 #[derive(Default, Deserialize)]
@@ -427,7 +451,13 @@ mod tests {
     #[tokio::test]
     async fn retune_ends_previous_stream_and_replaces_station() {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
-        let before = radio.tune("Lo-Fi Rain".to_owned(), false, LyricLanguage::English, None);
+        let before = radio.tune(
+            "Lo-Fi Rain".to_owned(),
+            false,
+            LyricLanguage::English,
+            None,
+            false,
+        );
         let id = radio.station().unwrap().id;
         let old_stream = stream(
             State(radio.clone()),
@@ -442,6 +472,7 @@ mod tests {
             true,
             LyricLanguage::Japanese,
             Some("neon rain".to_owned()),
+            false,
         );
         let old_bytes = to_bytes(old_stream.into_body(), 1024).await.unwrap();
 
@@ -475,6 +506,7 @@ mod tests {
                     vocals: false,
                     lyric_theme: None,
                     lyric_language: RawLyricLanguage::Omitted,
+                    radio_dj: false,
                 }),
             )
             .await;
@@ -488,6 +520,7 @@ mod tests {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
         let req: TuneRequest = serde_json::from_str(r#"{"genre":"Cyberpunk Noir"}"#).unwrap();
         assert!(!req.vocals);
+        assert!(!req.radio_dj);
         assert!(req.lyric_theme.is_none());
         assert!(matches!(req.lyric_language, RawLyricLanguage::Omitted));
 
@@ -495,6 +528,7 @@ mod tests {
         assert_eq!(code, StatusCode::ACCEPTED);
         let status = serde_json::to_value(status).unwrap();
         assert_eq!(status["station"]["vocals"], false);
+        assert_eq!(status["station"]["radio_dj"], false);
         assert_eq!(status["station"]["lyric_language"], "english");
 
         for theme in ["a".repeat(161), "neon\nrain".to_owned()] {
@@ -505,11 +539,46 @@ mod tests {
                     vocals: true,
                     lyric_theme: Some(theme),
                     lyric_language: RawLyricLanguage::Omitted,
+                    radio_dj: false,
                 }),
             )
             .await;
             assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
         }
+    }
+
+    #[tokio::test]
+    async fn dj_setting_updates_the_shared_station_without_retuning() {
+        let radio = Arc::new(Radio::new(CancellationToken::new()));
+        let req = serde_json::from_str(r#"{"genre":"Synthwave","radio_dj":true}"#).unwrap();
+        let (_, Json(initial)) = tune(State(radio.clone()), Json(req)).await.unwrap();
+        let station = radio.station().unwrap();
+        assert_eq!(
+            serde_json::to_value(initial).unwrap()["station"]["radio_dj"],
+            true
+        );
+        let Json(updated) = set_dj(
+            State(radio.clone()),
+            Path(station.id),
+            Json(DjSetting { enabled: false }),
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&station, &radio.station().unwrap()));
+        assert!(!station.cancelled.is_cancelled());
+        assert_eq!(
+            serde_json::to_value(updated).unwrap()["station"]["radio_dj"],
+            false
+        );
+        assert!(matches!(
+            set_dj(
+                State(radio),
+                Path(station.id + 1),
+                Json(DjSetting { enabled: true })
+            )
+            .await,
+            Err(StatusCode::NOT_FOUND)
+        ));
     }
 
     #[tokio::test]
@@ -567,7 +636,13 @@ mod tests {
     #[tokio::test]
     async fn levels_returns_not_found_for_failed_and_retuned_stations() {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
-        radio.tune("Lo-Fi Rain".to_owned(), false, LyricLanguage::English, None);
+        radio.tune(
+            "Lo-Fi Rain".to_owned(),
+            false,
+            LyricLanguage::English,
+            None,
+            false,
+        );
         let station = radio.station().unwrap();
         let id = station.id;
 
@@ -592,6 +667,7 @@ mod tests {
             false,
             LyricLanguage::English,
             None,
+            false,
         );
         let err = match levels(State(radio), Path(id), Query(ClientQuery::default())).await {
             Ok(_) => panic!("expected 404 for retuned station"),
@@ -608,6 +684,7 @@ mod tests {
             false,
             LyricLanguage::English,
             None,
+            false,
         );
         let station = radio.station().unwrap();
         let id = station.id;
