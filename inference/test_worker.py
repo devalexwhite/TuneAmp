@@ -1,6 +1,8 @@
 """Unit tests for inference/worker.py lyric and vocal prompt handling."""
 
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 from inference import worker
 
@@ -29,12 +31,14 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(worker._has_verse_and_chorus(assistant_example))
             self.assertTrue(worker._matches_language(assistant_example, lang))
 
-    def test_generate_puts_vocal_cue_before_instrumental_prompt(self):
+    def test_generate_uses_matching_lyrics_and_excludes_conflicting_instrumental_cues(self):
         captured = {}
+        lyrics = "[verse]\n雨音が響く夜\n\n[chorus]\n君へ歌を届けたい"
+        lyric_style = "jazz noir, brushed drums, upright bass"
 
         class FakeAudio:
-            def __init__(self):
-                self.shape = (2, 48 * worker.SAMPLE_RATE)
+            def __init__(self, duration):
+                self.shape = (2, duration * worker.SAMPLE_RATE)
 
             @property
             def T(self):
@@ -53,12 +57,9 @@ class WorkerTests(unittest.TestCase):
 
                 return FakeArray()
 
-        class FakeOutput:
-            audios = (FakeAudio(),)
-
         def fake_pipe(**kwargs):
             captured.update(kwargs)
-            return FakeOutput()
+            return SimpleNamespace(audios=(FakeAudio(kwargs["audio_duration"]),))
 
         class FakeCuda:
             @staticmethod
@@ -100,23 +101,40 @@ class WorkerTests(unittest.TestCase):
             def offload(self):
                 pass
 
-        class FakeLyricGen:
-            def generate(self, _torch, _prompt, _theme, _lang):
-                return "[verse]\nLine one\n\n[chorus]\nLine two", 0.5
-
+        lyric_gen = Mock()
+        lyric_gen.generate.return_value = (lyrics, 0.5)
+        torch = FakeTorch()
+        prompt = "Instrumental-only jazz noir, brushed drums; no vocals or singing, upright bass"
         header, _pcm = worker.generate(
             fake_pipe,
-            FakeTorch(),
+            torch,
             FakeHook(),
-            FakeLyricGen(),
-            "Late-night jazz noir, brushed drums, upright bass",
+            lyric_gen,
+            prompt,
             48,
             vocals=True,
             lyric_language="japanese",
         )
-        self.assertTrue(captured["prompt"].startswith("Vocal-forward song sung in Japanese,"))
-        self.assertEqual(captured["vocal_language"], "ja")
-        self.assertEqual(header["lyrics"], "[verse]\nLine one\n\n[chorus]\nLine two")
+        lyric_gen.generate.assert_called_once_with(torch, lyric_style, None, "japanese")
+        expected_lyrics = "[Verse 1]\n雨音が響く夜\n\n[Chorus]\n君へ歌を届けたい"
+        self.assertEqual(captured, {
+            "prompt": "Vocal-forward song sung in Japanese, clear expressive lead vocals entering early, "
+                      "well-enunciated singing, jazz noir, brushed drums, upright bass.",
+            "lyrics": expected_lyrics,
+            "vocal_language": "ja",
+            "audio_duration": 48,
+            "guidance_scale": 1.0,
+            "num_inference_steps": 8,
+            "shift": 1.0,
+        })
+        self.assertEqual(header["lyrics"], expected_lyrics)
+
+        header, _pcm = worker.generate(fake_pipe, FakeTorch(), FakeHook(), None, prompt, 24)
+        self.assertEqual(captured["lyrics"], "[Instrumental]")
+        self.assertEqual(captured["prompt"], f"{prompt}. Instrumental music, no vocals.")
+        self.assertEqual(captured["audio_duration"], 24)
+        self.assertEqual(captured["shift"], 3.0)
+        self.assertNotIn("lyrics", header)
 
     def test_rejects_english_chorus_in_japanese(self):
         lyrics = (
@@ -235,13 +253,26 @@ class WorkerTests(unittest.TestCase):
             pool = worker._FALLBACK_POOLS[lang]
             self.assertGreaterEqual(len(pool), 4, f"{lang} should have multiple fallback lyrics")
             rendered = [
-                worker._fallback_lyrics("synthwave", "neon rain", lang, index=i)
+                worker._fallback_lyrics("neon rain", lang, index=i)
                 for i in range(len(pool))
             ]
             self.assertEqual(len(set(rendered)), len(pool), f"{lang} fallbacks must be distinct")
             for lyrics in rendered:
                 self.assertTrue(worker._has_verse_and_chorus(lyrics), f"{lang} fallback missing sections")
                 self.assertTrue(worker._matches_language(lyrics, lang), f"{lang} fallback failed language check")
+
+    def test_english_fallback_uses_a_short_theme_and_omits_arrangement_cues(self):
+        gen = worker.LyricGenerator(timeout_seconds=0.05)
+        gen._trigger_load = lambda _torch: gen._load_done.set()
+        caption = "Dark ambient drone, evolving low frequencies, granular texture, no drums"
+        lyrics, _ = gen.generate(None, caption, None)
+        self.assertNotIn(caption, lyrics)
+        self.assertTrue(worker._matches_language(lyrics, "english"))
+
+        lyrics, _ = gen.generate(None, caption, "[Instrumental] pale moon over water and the streets")
+        self.assertIn("pale moon over water", lyrics)
+        self.assertNotIn("[Instrumental]", lyrics)
+        self.assertNotIn("and the streets", lyrics)
 
     def test_lyric_generator_rotates_fallbacks_when_model_unavailable(self):
         gen = worker.LyricGenerator(timeout_seconds=0.05)
@@ -294,7 +325,7 @@ class WorkerTests(unittest.TestCase):
         for lang in ("english", "chinese", "japanese"):
             gen = worker.LyricGenerator(timeout_seconds=2.0)
             gen._ready.set()
-            fb0 = worker._fallback_lyrics("synthwave", "midnight", lang, index=0)
+            fb0 = worker._fallback_lyrics("midnight", lang, index=0)
             # Punctuation/whitespace/case-only variant of fb0
             punct_variant = "\n".join(
                 (line.upper() + "!!" if lang == "english" else line + "。")

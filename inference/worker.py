@@ -25,6 +25,8 @@ LYRIC_TIMEOUT_SECONDS = 20.0
 SAMPLE_RATE = 48_000
 MIB = 1024**2
 
+_ACE_STEP_LYRIC_TAGS = {"[verse]": "[Verse 1]", "[chorus]": "[Chorus]"}
+
 _LANGUAGE_CONFIG = {
     "english": {
         "vocal_language": "en",
@@ -129,6 +131,14 @@ _KANA_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^|]*\|>")
 _BRACKETED_HEADING_RE = re.compile(r"^\s*[\[【(（][^\[\]【】()（）]{1,32}[\]】)）]\s*[:：]?\s*$")
+_INSTRUMENTAL_CUE_RE = re.compile(
+    r"\[instrumental\]|\b(?:"
+    r"instrumental(?:[- ]only)?(?!\s+(?:break|interlude))"
+    r"|(?:no|without)\s+(?:any\s+)?(?:vocals?|singing|lyrics)"
+    r"(?:\s+(?:or|and)\s+(?:vocals?|singing|lyrics))*"
+    r"|(?:vocals?|lyrics)[- ]free|non[- ]vocal)\b",
+    re.IGNORECASE,
+)
 
 
 def _sanitize_user_text(text: str | None, tokenizer=None) -> str:
@@ -141,6 +151,13 @@ def _sanitize_user_text(text: str | None, tokenizer=None) -> str:
             if tok and tok in cleaned:
                 cleaned = cleaned.replace(tok, " ")
     return " ".join(cleaned.split())
+
+
+def _vocal_style(prompt: str) -> str:
+    # An explicit instrumental directive competes with the lyric conditioning.
+    style = _INSTRUMENTAL_CUE_RE.sub(" ", _sanitize_user_text(prompt))
+    style = re.sub(r"(?:\s*[,;]\s*)+", ", ", style).strip(" ,.;:-")
+    return " ".join(style.split())
 
 
 _SONG_ANGLES = {
@@ -521,14 +538,15 @@ def _matches_language(lyrics: str, language: str) -> bool:
     )
 
 
-def _fallback_lyrics(
-    prompt: str, theme: str | None, language: str = "english", index: int = 0
-) -> str:
+def _fallback_lyrics(theme: str | None, language: str = "english", index: int = 0) -> str:
     lang = _normalize_language(language)
     pool = _FALLBACK_POOLS[lang]
     template = pool[index % len(pool)]
     if lang == "english":
-        subject = (theme or prompt or "midnight").strip()
+        # Keep arrangement instructions and long themes out of the sung line.
+        theme_words = re.sub(r"\[[^\]]*\]", " ", _sanitize_user_text(theme)).split()
+        angles = _SONG_ANGLES[lang]
+        subject = " ".join(theme_words[:4]) or angles[index % len(angles)]
         return template.format(subject=subject)
     return template
 
@@ -569,7 +587,7 @@ class LyricGenerator:
         """Start loading the CPU lyric model in the background immediately."""
         self._trigger_load(torch)
 
-    def _next_fallback(self, prompt: str, theme: str | None, lang: str) -> str:
+    def _next_fallback(self, theme: str | None, lang: str) -> str:
         pool_size = len(_FALLBACK_POOLS[lang])
         with self._lock:
             recent = self._recent_lyrics.get(lang)
@@ -578,7 +596,7 @@ class LyricGenerator:
             chosen_idx = start_idx
             for offset in range(pool_size):
                 idx = start_idx + offset
-                candidate = _fallback_lyrics(prompt, theme, lang, index=idx)
+                candidate = _fallback_lyrics(theme, lang, index=idx)
                 key = _normalize_lyrics_key(candidate)
                 if not recent or key not in recent:
                     chosen = candidate
@@ -589,13 +607,13 @@ class LyricGenerator:
                 last_key = recent[-1] if recent else None
                 for offset in range(pool_size):
                     idx = start_idx + offset
-                    candidate = _fallback_lyrics(prompt, theme, lang, index=idx)
+                    candidate = _fallback_lyrics(theme, lang, index=idx)
                     if _normalize_lyrics_key(candidate) != last_key:
                         chosen = candidate
                         chosen_idx = idx
                         break
                 if chosen is None:
-                    chosen = _fallback_lyrics(prompt, theme, lang, index=start_idx)
+                    chosen = _fallback_lyrics(theme, lang, index=start_idx)
                     chosen_idx = start_idx
             self._fallback_index[lang] = chosen_idx + 1
         self._record_lyrics(lang, chosen)
@@ -752,14 +770,14 @@ class LyricGenerator:
             wait_budget = min(self._timeout * 0.4, 6.0)
             self._load_done.wait(timeout=wait_budget)
             if not self._ready.is_set():
-                return self._next_fallback(prompt, theme, lang), round(
+                return self._next_fallback(theme, lang), round(
                     time.monotonic() - start, 3
                 )
 
         deadline = start + self._timeout
         remaining_timeout = deadline - time.monotonic()
         if remaining_timeout <= 0.1:
-            return self._next_fallback(prompt, theme, lang), round(
+            return self._next_fallback(theme, lang), round(
                 time.monotonic() - start, 3
             )
 
@@ -795,7 +813,7 @@ class LyricGenerator:
             cleaned = None
 
         if cleaned is None or self._is_recent_duplicate(lang, cleaned):
-            return self._next_fallback(prompt, theme, lang), round(
+            return self._next_fallback(theme, lang), round(
                 time.monotonic() - start, 3
             )
         self._record_lyrics(lang, cleaned)
@@ -857,14 +875,22 @@ def generate(
     lyrics = "[Instrumental]"
     lyric_seconds = None
     vocal_language = "en"
+    shift = 3.0
     if vocals:
-        lyrics, lyric_seconds = lyric_gen.generate(torch, prompt, lyric_theme, lang)
+        style = _vocal_style(prompt)
+        lyrics, lyric_seconds = lyric_gen.generate(torch, style, lyric_theme, lang)
+        lyrics = "\n".join(_ACE_STEP_LYRIC_TAGS.get(line, line) for line in lyrics.splitlines())
         vocal_language = lang_cfg["vocal_language"]
+        # The native turbo worker uses shift 1. The diffusers default of 3 made
+        # some short clips come back as accompaniment even with structured lyrics.
+        shift = 1.0
         full_prompt = (
             f"Vocal-forward song {lang_cfg['prompt_cue']}, "
-            f"clear expressive lead vocals entering early, well-enunciated singing, "
-            f"{prompt}."
+            "clear expressive lead vocals entering early, well-enunciated singing"
         )
+        if style:
+            full_prompt += f", {style}"
+        full_prompt += "."
     else:
         full_prompt = f"{prompt}. Instrumental music, no vocals."
 
@@ -878,6 +904,7 @@ def generate(
             audio_duration=duration,
             guidance_scale=1.0,
             num_inference_steps=8,
+            shift=shift,
         ).audios[0]
         decoder_hook.offload()
         if audio.shape != (2, duration * SAMPLE_RATE) or not torch.isfinite(audio).all():

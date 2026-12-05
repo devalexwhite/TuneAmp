@@ -139,7 +139,7 @@ impl Station {
         let (dj_jobs, dj_queue) = mpsc::channel(1);
         let (audio, _) = broadcast::channel(256);
         let (levels, _) = watch::channel(AudioLevels::default());
-        let prompt = station_prompt(&genre).to_owned();
+        let prompt = station_prompt(&genre, vocals).to_owned();
         let status = Mutex::new(StationStatus {
             id,
             genre,
@@ -615,7 +615,7 @@ impl Radio {
     }
 }
 
-fn station_prompt(genre: &str) -> &str {
+fn station_prompt(genre: &str, vocals: bool) -> &str {
     match genre.to_ascii_lowercase().as_str() {
         "blade runner synthwave" => {
             "Cinematic retro-futurist synthwave, slow pulsing analog bass, expansive polyphonic synth pads, distant drums, bittersweet lead melody, rain-soaked neon skyline mood"
@@ -628,6 +628,9 @@ fn station_prompt(genre: &str) -> &str {
         }
         "dark ambient" => {
             "Dark ambient drone, slow evolving low frequencies, granular texture, distant metallic echoes, minimal melody, no drums"
+        }
+        "midnight jazz noir" if vocals => {
+            "Vocal jazz ballad with a close-miked lead jazz singer, warm piano trio, upright bass, brushed drums, muted trumpet fills between vocal lines, slow smoky swing"
         }
         "midnight jazz noir" => {
             "Late-night jazz noir, brushed drums, upright bass, muted trumpet and warm piano voicings, smoky intimacy, understated swing"
@@ -645,6 +648,21 @@ mod tests {
     use crate::inference::{FRAME_BYTES, SAMPLE_RATE};
     use std::{process::Stdio, time::SystemTime};
     use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+    #[test]
+    fn midnight_jazz_uses_a_singer_led_arrangement_in_vocal_mode() {
+        let (station, _queue) = Station::new(
+            1,
+            "Midnight Jazz Noir".to_owned(),
+            true,
+            LyricLanguage::Japanese,
+            None,
+            CancellationToken::new(),
+        );
+        assert!(station.prompt.contains("close-miked lead jazz singer"));
+        assert!(station.prompt.contains("trumpet fills between vocal lines"));
+        assert!(station_prompt("Midnight Jazz Noir", false).starts_with("Late-night jazz noir"));
+    }
 
     const TEST_WORKER: &str = r#"
 import json, math, os, struct, sys
