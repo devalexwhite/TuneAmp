@@ -2835,10 +2835,18 @@ function initCity() {
     const carWorldPose = new Float32Array(groundCarData.length * 6);
     const rainFxColor = new THREE.Color();
 
+    // Placed facade awning bay cache (populated in rebuildGridAround so splashes only spawn on real canopies)
+    const MAX_AWNING_BAYS = facadeCapacity;
+    const placedAwningSide = new Int8Array(MAX_AWNING_BAYS);
+    const placedAwningZ = new Float32Array(MAX_AWNING_BAYS);
+    let placedAwningCount = 0;
+
     function getGroundHeight(wx, wz) {
         const lx = Math.abs(wrapAround(wx, 0, CELL_SIZE * 0.5));
         const lz = Math.abs(wrapAround(wz, 0, CELL_SIZE * 0.5));
-        return (lx >= HALF_ROAD && lz >= HALF_ROAD) ? SIDEWALK_HEIGHT : 0;
+        if (lx >= HALF_ROAD && lz >= HALF_ROAD) return SIDEWALK_HEIGHT;
+        if (lx < HALF_ROAD && lz < HALF_ROAD) return 0.02;
+        return 0;
     }
 
     function spawnRipple(x, y, z, maxScale, r = 0.62, g = 0.88, b = 0.98, carIdx = -1) {
@@ -2930,6 +2938,7 @@ function initCity() {
         let steamIdx = 0;
         let poolIdx = 0;
         let pavementIdx = 0;
+        placedAwningCount = 0;
         let towerIdx = 0;
         let deckIdx = 0;
         facades.reset();
@@ -3062,6 +3071,11 @@ function initCity() {
                 pavement.setMatrixAt(pavementIdx++, dummy.matrix);
                 for (let bay = 0; bay < baysPerSide; bay++) {
                     const z = row * CELL_SIZE + HALF_ROAD + (bay + 0.5) * BAY_WIDTH;
+                    if (placedAwningCount < MAX_AWNING_BAYS) {
+                        placedAwningSide[placedAwningCount] = side;
+                        placedAwningZ[placedAwningCount] = z;
+                        placedAwningCount++;
+                    }
                     const lineup = side > 0 ? eastBays : westBays;
                     const phase = ((row + 1) % 7 + 7) % 7;
                     const variant = lineup[(bay + phase) % baysPerSide];
@@ -3291,9 +3305,11 @@ function initCity() {
             // Advancing stride by PI per step keeps stance foot velocity equal and opposite to body travel (zero foot slide).
             const strideAmp = 0.34 * s;
             p.stride += p.travel * (Math.PI / (2 * strideAmp));
-            const targetBlend = p.speed > 0.05 ? Math.min(1, p.speed / p.cruise) : 0;
-            const blendRate = targetBlend < p.walkBlend ? 16 : 9;
-            p.walkBlend += (targetBlend - p.walkBlend) * Math.min(1, dt * blendRate);
+            // Only update walkBlend while translating so a planted stance foot never slides after stopping
+            if (p.travel > 1e-5) {
+                const targetBlend = Math.min(1, p.speed / p.cruise);
+                p.walkBlend += (targetBlend - p.walkBlend) * Math.min(1, p.travel * 6.5);
+            }
             if (!actorInView(actorX, actorZ)) continue;
 
             const wb = p.walkBlend;
@@ -3301,9 +3317,7 @@ function initCity() {
             const idleBreath = Math.sin(elapsed * 1.85 + p.phase);
             // Subtle pelvic bob synced to double-support / mid-stance (kept within leg IK reach)
             const bob = Math.abs(Math.sin(stride)) * 0.028 * wb + idleBreath * 0.006 * (1 - wb);
-            const sidewalk = Math.abs(wrapAround(p.along, 0, CELL_SIZE * 0.5));
-            const curbRamp = THREE.MathUtils.smoothstep(sidewalk, ROAD_W * 0.5 - 1.55, ROAD_W * 0.5 + 1.1);
-            const ground = curbRamp * SIDEWALK_HEIGHT;
+            const ground = getGroundHeight(actorX, actorZ);
 
             // 1. Pelvis / Torso / Trench Coat (pelvis at 0.90*s so hip at 0.87*s is always within 2-bone IK reach)
             const torsoPitch = 0.055 * wb + 0.012 * idleBreath * (1 - wb);
@@ -3328,24 +3342,23 @@ function initCity() {
             pedHead.setMatrixAt(count, _mat);
             pedHead.setColorAt(count, p.skin);
 
-            // Cache bare (non-umbrella) pedestrians for head/shoulder rain impacts
+            // Cache bare (non-umbrella) pedestrians using outer top of head sphere (0.21 + 0.145 = 0.355 * s)
             if (!p.hasUmbrella && nearBarePedCount < MAX_NEAR_BARE_PEDS) {
                 const dz = cameraZ - actorZ;
                 if (dz > -6 && dz < 36 && Math.abs(actorX - cameraX) < 22) {
                     const bi = nearBarePedCount * 4;
                     nearBarePeds[bi] = _jointPos.x;
-                    nearBarePeds[bi + 1] = _jointPos.y + 0.24 * s;
+                    nearBarePeds[bi + 1] = _jointPos.y + 0.355 * s;
                     nearBarePeds[bi + 2] = _jointPos.z;
                     nearBarePeds[bi + 3] = s;
                     nearBarePedCount++;
                 }
             }
 
-            // 3. Articulated Legs via Exact 2-Bone Analytical IK (grounded stance, zero slide, zero penetration)
+            // 3. Articulated Legs via Exact 2-Bone Analytical IK (per-foot ground height, zero slide, zero curb clipping)
             const L1 = 0.42 * s;
             const L2 = 0.41 * s;
             const maxReach = (L1 + L2) * 0.994;
-            const ankleGroundY = ground + 0.10 * s;
 
             for (let legIdx = 0; legIdx < 2; legIdx++) {
                 const side = legIdx === 0 ? -1 : 1;
@@ -3353,20 +3366,20 @@ function initCity() {
                 const u = ((phase % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
 
                 let footLocalZ;
-                let footWorldY;
+                let footLift;
                 let anklePitch;
                 if (u < Math.PI) {
                     // Stance phase: foot planted flat on ground, moving backward at exact body speed
                     const st = u / Math.PI;
                     footLocalZ = (1 - 2 * st) * strideAmp * wb;
-                    footWorldY = ankleGroundY;
+                    footLift = 0;
                     anklePitch = 0;
                 } else {
                     // Swing phase: smooth arc off ground and forward to next heel strike
                     const sw = (u - Math.PI) / Math.PI;
                     footLocalZ = -Math.cos(sw * Math.PI) * strideAmp * wb;
                     const lift = Math.sin(sw * Math.PI);
-                    footWorldY = ankleGroundY + lift * 0.13 * s * wb;
+                    footLift = lift * 0.13 * s * wb;
                     anklePitch = lift * 0.20 * wb;
                 }
 
@@ -3374,6 +3387,12 @@ function initCity() {
                 const hipX = actorX + p.headingZ * (side * 0.115 * s);
                 const hipZ = actorZ - p.headingX * (side * 0.115 * s);
                 const hipY = _torsoPos.y - 0.03 * s;
+
+                // Evaluate per-foot ground elevation so boots never clip curbs
+                const footWorldX = hipX + p.headingX * footLocalZ;
+                const footWorldZ = hipZ + p.headingZ * footLocalZ;
+                const ankleGroundY = getGroundHeight(footWorldX, footWorldZ) + 0.10 * s;
+                const footWorldY = ankleGroundY + footLift;
 
                 const dy = Math.max(0.12 * s, hipY - footWorldY);
                 const dz = footLocalZ;
@@ -3574,14 +3593,24 @@ function initCity() {
             rafId = 0;
         }
         document.documentElement.removeAttribute("data-city3d");
+        for (const batch of [
+            pedCoats, pedHead, pedUpperArms, pedForearms, pedThighs, pedCalves, pedFeet,
+            umbrellaShafts, umbrellaCanopies, rainRipples, rainSplashes, umbrellaDrips, carWake,
+        ]) batch.dispose();
         for (const geo of [
             pedModel.torso, pedModel.head, pedModel.upperArm, pedModel.forearm,
             pedModel.thigh, pedModel.calf, pedModel.foot,
             umbrellaModel.shaft, umbrellaModel.canopy,
             rippleGeo, splashGeo, dripGeo, wakeGeo,
         ]) geo.dispose();
+        const disposedTex = new Set();
         for (const mat of [coatMat, pantsMat, bootMat, skinMat, shaftMat, canopyMat, rippleMat, splashMat, dripMat, wakeMat]) {
-            if (mat.map) mat.map.dispose();
+            for (const tex of [mat.map, mat.roughnessMap, mat.bumpMap]) {
+                if (tex && !disposedTex.has(tex)) {
+                    disposedTex.add(tex);
+                    tex.dispose();
+                }
+            }
             mat.dispose();
         }
         if (window.TuneAmpCity) window.TuneAmpCity = null;
@@ -3590,6 +3619,7 @@ function initCity() {
         REDUCED_MOTION.removeEventListener("change", onMotionChange);
         window.removeEventListener("resize", onResize);
         document.removeEventListener("visibilitychange", onVisibilityChange);
+        canvas.removeEventListener("webglcontextlost", onContextLost);
     }
 
     rebuildGridAround(Math.round(cameraZ / CELL_SIZE));
@@ -3710,13 +3740,15 @@ function initCity() {
                     const upZ = nearUmbrellas[ui + 6];
                     const vx = wx - ux;
                     const vy = ry - uy;
+                    const prevVy = prevY - uy;
                     const vz = wz - uz;
-                    const localY = vx * upX + vy * upY + vz * upZ;
-                    const r2 = vx * vx + vy * vy + vz * vz - localY * localY;
+                    const localCurrY = vx * upX + vy * upY + vz * upZ;
+                    const localPrevY = vx * upX + prevVy * upY + vz * upZ;
+                    const r2 = vx * vx + vy * vy + vz * vz - localCurrY * localCurrY;
                     if (r2 < ur * ur) {
                         const domeY = 0.16 - 0.42 * (r2 / (ur * ur));
-                        if (localY <= domeY + 0.14 && localY >= domeY - 0.55) {
-                            const corr = domeY - localY;
+                        if (localCurrY <= domeY + 0.08 && localPrevY >= domeY - 0.12) {
+                            const corr = domeY - localCurrY;
                             spawnSplash(wx + upX * corr, ry + upY * corr, wz + upZ * corr, 0.55 + rand() * 0.35, 0.78, 0.96, 1.0);
                             hitSurface = true;
                             break;
@@ -3732,7 +3764,7 @@ function initCity() {
                             const dz = wz - nearBarePeds[bi + 2];
                             const br = 0.34 * nearBarePeds[bi + 3];
                             if (dx * dx + dz * dz < br * br) {
-                                spawnSplash(wx, headY - 0.04, wz, 0.42 + rand() * 0.25, 0.76, 0.94, 1.0);
+                                spawnSplash(wx, headY + 0.02, wz, 0.42 + rand() * 0.25, 0.76, 0.94, 1.0);
                                 hitSurface = true;
                                 break;
                             }
@@ -3752,9 +3784,9 @@ function initCity() {
                             const carIdx = nearCars[ci + 7];
                             const localZ = (dx * hx + dz * hz) / cs;
                             const localX = (dx * hz - dz * hx) / cs;
-                            if (Math.abs(localX) < 0.96 && localZ > -1.45 && localZ < 0.65) {
-                                spawnSplash(localX, 1.92, localZ, 0.60 + rand() * 0.35, 0.78, 0.95, 1.0, carIdx);
-                                spawnRipple(localX, 1.915, localZ, 0.45 + rand() * 0.22, 0.72, 0.92, 1.0, carIdx);
+                            if (Math.abs(localX) < 0.44 && localZ > -1.12 && localZ < 0.28) {
+                                spawnSplash(localX, 1.915, localZ, 0.60 + rand() * 0.35, 0.78, 0.95, 1.0, carIdx);
+                                spawnRipple(localX, 1.912, localZ, 0.45 + rand() * 0.22, 0.72, 0.92, 1.0, carIdx);
                                 hitSurface = true;
                                 break;
                             }
@@ -3838,7 +3870,7 @@ function initCity() {
                 const r = rand() * 0.24 * nearBarePeds[bi + 3];
                 spawnSplash(
                     nearBarePeds[bi] + Math.cos(ang) * r,
-                    nearBarePeds[bi + 1] - 0.06 - rand() * 0.18,
+                    nearBarePeds[bi + 1] + 0.02,
                     nearBarePeds[bi + 2] + Math.sin(ang) * r,
                     0.42 + rand() * 0.22, 0.76, 0.94, 1.0,
                 );
@@ -3854,10 +3886,11 @@ function initCity() {
             const spd = nearCars[ci + 4];
             const carIdx = nearCars[ci + 7];
             if (rand() < dt * 11.0) {
-                const lx = (rand() - 0.5) * 1.65;
-                const lz = -1.25 + rand() * 1.65;
-                spawnSplash(lx, 1.92, lz, 0.62 + rand() * 0.35, 0.78, 0.95, 1.0, carIdx);
-                spawnRipple(lx, 1.915, lz, 0.42 + rand() * 0.22, 0.72, 0.92, 1.0, carIdx);
+                // Constrain roof splashes/ripples to the flat roof crown region so they sit flush
+                const lx = (rand() - 0.5) * 0.84;
+                const lz = -1.10 + rand() * 1.35;
+                spawnSplash(lx, 1.915, lz, 0.62 + rand() * 0.35, 0.78, 0.95, 1.0, carIdx);
+                spawnRipple(lx, 1.912, lz, 0.42 + rand() * 0.22, 0.72, 0.92, 1.0, carIdx);
             }
             if (spd > 1.8 && rand() < dt * Math.min(28, spd * 2.4)) {
                 const side = rand() < 0.5 ? -0.95 : 0.95;
@@ -3875,21 +3908,24 @@ function initCity() {
             }
         }
 
-        // Building awnings strictly on actual placed curved canopy geometry (never in intersections or open air)
-        const awningSpawns = Math.max(1, Math.round(dt * 42));
-        for (let a = 0; a < awningSpawns; a++) {
-            const side = rand() < 0.5 ? -1 : 1;
-            const az = cameraZ - 2 - rand() * 42;
-            const localZ = Math.abs(wrapAround(az, 0, CELL_SIZE * 0.5));
-            // Skip cross-street intersections (where no facade bay exists)
-            if (localZ < HALF_ROAD + 0.6) continue;
-            // Exact quarter-circle canopyShell profile: canopyY=6.46, z=0.5, facade x=side*13.13, y=SIDEWALK_HEIGHT
-            const theta = (0.12 + rand() * 0.76) * Math.PI * 0.52;
-            const localDepth = 0.5 + Math.cos(theta) * 2.20;
-            const ax = side * (13.13 - localDepth);
-            const ay = SIDEWALK_HEIGHT + 6.46 - Math.sin(theta) * 1.60 + 0.04;
-            const warm = rand() < 0.45;
-            spawnSplash(ax, ay, az, 0.72 + rand() * 0.48, warm ? 1.0 : 0.68, warm ? 0.88 : 0.95, warm ? 0.72 : 1.0);
+        // Building awnings sampled directly from placed facade canopy bays (zero open-air spawns)
+        if (placedAwningCount > 0) {
+            const awningSpawns = Math.max(1, Math.round(dt * 42));
+            for (let a = 0; a < awningSpawns; a++) {
+                const idx = Math.floor(rand() * placedAwningCount);
+                const bayZ = placedAwningZ[idx];
+                const dz = cameraZ - bayZ;
+                if (dz < -6 || dz > 48) continue;
+                const side = placedAwningSide[idx];
+                // Each bay has 3 canopy shells spanning [-8.59, +8.59] along Z around bayZ
+                const az = bayZ + (rand() - 0.5) * 16.4;
+                const theta = (0.12 + rand() * 0.76) * Math.PI * 0.52;
+                const localDepth = 0.5 + Math.cos(theta) * 2.20;
+                const ax = side * (13.13 - localDepth);
+                const ay = SIDEWALK_HEIGHT + 6.46 - Math.sin(theta) * 1.60 + 0.04;
+                const warm = rand() < 0.45;
+                spawnSplash(ax, ay, az, 0.72 + rand() * 0.48, warm ? 1.0 : 0.68, warm ? 0.88 : 0.95, warm ? 0.72 : 1.0);
+            }
         }
 
         // Update pooled concentric water ripples (supporting both world-fixed and car-attached roof ripples)
@@ -4064,12 +4100,14 @@ function initCity() {
         }
     }
 
-    window.addEventListener("resize", onResize);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    canvas.addEventListener("webglcontextlost", (event) => {
+    function onContextLost(event) {
         event.preventDefault();
         teardown();
-    });
+    }
+
+    window.addEventListener("resize", onResize);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    canvas.addEventListener("webglcontextlost", onContextLost);
     REDUCED_MOTION.addEventListener("change", onMotionChange);
 
     window.TuneAmpCity = {
