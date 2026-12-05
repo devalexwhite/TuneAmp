@@ -1,5 +1,6 @@
 """Persistent CUDA music generator. JSON lines describe each raw PCM payload."""
 
+from collections import deque
 import json
 import os
 import re
@@ -20,7 +21,7 @@ MODEL = "Runware/acestep-v15-turbo-diffusers"
 REVISION = "be23effe449c5957947f3020fd63bee23c64abe4"
 LYRIC_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 LYRIC_MAX_NEW_TOKENS = 160
-LYRIC_TIMEOUT_SECONDS = 12.0
+LYRIC_TIMEOUT_SECONDS = 20.0
 SAMPLE_RATE = 48_000
 MIB = 1024**2
 
@@ -142,16 +143,255 @@ def _sanitize_user_text(text: str | None, tokenizer=None) -> str:
     return " ".join(cleaned.split())
 
 
+_SONG_ANGLES = {
+    "english": [
+        "late-night train window reflections",
+        "neon rain on empty crossroads",
+        "rooftop wind before sunrise",
+        "distant radio static and memory",
+        "quiet footsteps down a glowing alley",
+        "amber streetlights fading into fog",
+        "drifting headlights on a wet highway",
+        "midnight skyline heartbeat",
+    ],
+    "chinese": [
+        "深夜列车窗外的流光",
+        "雨后十字路口的霓虹倒影",
+        "黎明前天台的微风",
+        "电台微弱信号里的旧日记忆",
+        "寂静小巷里渐远的脚步声",
+        "雾色中渐暗的暖黄路灯",
+        "潮湿高架桥上流动的车灯",
+        "午夜天际线下的城市脉搏",
+    ],
+    "japanese": [
+        "深夜の車窓に流れる光",
+        "雨上がりの交差点に揺れるネオン",
+        "夜明け前の屋上を吹く風",
+        "遠いラジオのノイズと記憶",
+        "静かな路地に響く足音",
+        "霧の中へ溶けていく街灯",
+        "濡れた高速道路を走るヘッドライト",
+        "真夜中のスカイラインの鼓動",
+    ],
+}
+
+_FALLBACK_POOLS = {
+    "english": [
+        (
+            "[verse]\n"
+            "Signals fading through {subject}\n"
+            "Static glowing in the dark\n"
+            "Every shadow holds a memory\n"
+            "Waiting for a quiet spark\n\n"
+            "[chorus]\n"
+            "Hold the frequency tonight\n"
+            "Let the echo carry through\n"
+            "Underneath the neon sky\n"
+            "Every wave returns to you"
+        ),
+        (
+            "[verse]\n"
+            "Raindrops tracing {subject} glass\n"
+            "Headlights drifting out of view\n"
+            "Footsteps echo down the avenue\n"
+            "Turning silver into blue\n\n"
+            "[chorus]\n"
+            "Stay inside this midnight glow\n"
+            "Let the rhythm pull us near\n"
+            "Through the hum of distant streets\n"
+            "Only melodies stay clear"
+        ),
+        (
+            "[verse]\n"
+            "Skyline breathing {subject} air\n"
+            "Soft reflections on the street\n"
+            "Every corner hums a quiet tune\n"
+            "Moving to a steady beat\n\n"
+            "[chorus]\n"
+            "Carry me across the night\n"
+            "Where the amber lanterns burn\n"
+            "Even when the hours fade\n"
+            "This is where our hearts return"
+        ),
+        (
+            "[verse]\n"
+            "Distant trains past {subject} lights\n"
+            "Windows blurring into gold\n"
+            "Whispered stories on the avenue\n"
+            "Keep the evening from the cold\n\n"
+            "[chorus]\n"
+            "Follow where the night winds go\n"
+            "Let the skyline sing our name\n"
+            "Every heartbeat in the dark\n"
+            "Keeps the quiet spark aflame"
+        ),
+        (
+            "[verse]\n"
+            "Velvet clouds and {subject} haze\n"
+            "Rooftop shadows stretch and sway\n"
+            "Neon rivers in the wet asphalt\n"
+            "Guide the weary hours away\n\n"
+            "[chorus]\n"
+            "Spin the dial until it shines\n"
+            "Let the chorus fill the room\n"
+            "Hand in hand beneath the mist\n"
+            "We outrun the midnight gloom"
+        ),
+        (
+            "[verse]\n"
+            "Quiet pulse of {subject} dreams\n"
+            "Lanterns flickering in the rain\n"
+            "Every note becomes a sanctuary\n"
+            "Washing out the heavy strain\n\n"
+            "[chorus]\n"
+            "Rise above the city hum\n"
+            "Let the open horizon gleam\n"
+            "Till the morning breaks the dark\n"
+            "We are living in the stream"
+        ),
+    ],
+    "chinese": [
+        (
+            "[verse]\n"
+            "霓虹在雨夜里缓缓闪烁\n"
+            "微弱的信号穿过沉默\n"
+            "每道光影都藏着回忆\n"
+            "在城市尽头轻轻呼唤\n\n"
+            "[chorus]\n"
+            "守住今晚流动的频率\n"
+            "让回声带我们远行\n"
+            "在雨幕与星火之间\n"
+            "所有旋律都回到你身边"
+        ),
+        (
+            "[verse]\n"
+            "末班车穿过寂静高架桥\n"
+            "玻璃窗映出模糊的街道\n"
+            "晚风吹散白天的喧嚣\n"
+            "只剩心跳随鼓点轻摇\n\n"
+            "[chorus]\n"
+            "跟着这束微光往前走\n"
+            "把疲惫留给身后的夜\n"
+            "当城市慢慢沉入梦乡\n"
+            "我们的歌声依然炽热"
+        ),
+        (
+            "[verse]\n"
+            "雨滴敲打着昏黄的街灯\n"
+            "倒影在湿润路面铺开\n"
+            "远处传来熟悉的旋律\n"
+            "把所有孤单悄悄融化\n\n"
+            "[chorus]\n"
+            "别让这一刻轻易溜走\n"
+            "让节奏点亮漫长黑夜\n"
+            "穿过薄雾与高楼之间\n"
+            "明天就在光影里苏醒"
+        ),
+        (
+            "[verse]\n"
+            "天台的风掠过星光边缘\n"
+            "远方车流像流动的银河\n"
+            "闭上眼听见时间的回响\n"
+            "把心事轻轻唱给夜空\n\n"
+            "[chorus]\n"
+            "在这片永不熄灭的夜色\n"
+            "我们沿着音符去飞翔\n"
+            "无论前路有多么遥远\n"
+            "这段旋律会一直相伴"
+        ),
+    ],
+    "japanese": [
+        (
+            "[verse]\n"
+            "雨のネオンが静かに揺れて\n"
+            "遠いノイズが夜を包む\n"
+            "記憶の欠片が光るたび\n"
+            "街の鼓動が胸に響く\n\n"
+            "[chorus]\n"
+            "今夜の周波数を離さないで\n"
+            "響くエコーが風に溶ける\n"
+            "濡れたアスファルトの向こう\n"
+            "すべての波が君へ帰る"
+        ),
+        (
+            "[verse]\n"
+            "終電の窓に流れる灯り\n"
+            "静かな駅に風が通り抜ける\n"
+            "昨日の迷いをそっと置いて\n"
+            "新しいリズムに身を委ねる\n\n"
+            "[chorus]\n"
+            "眠らない街の真ん中で\n"
+            "このメロディが空へ昇る\n"
+            "言葉にならない想いまで\n"
+            "光になって夜を照らす"
+        ),
+        (
+            "[verse]\n"
+            "霧の向こうに浮かぶビル群\n"
+            "濡れた舗道に星が映る\n"
+            "かすかなビートが背中を押して\n"
+            "歩幅が少しずつ軽くなる\n\n"
+            "[chorus]\n"
+            "夜明けの気配を探すように\n"
+            "僕らの声は遠くへ届く\n"
+            "どんなに長い夜だとしても\n"
+            "この歌だけは消えないから"
+        ),
+        (
+            "[verse]\n"
+            "屋上の風に髪が揺れて\n"
+            "遠いヘッドライトが河になる\n"
+            "胸の奥で鳴り始めた音が\n"
+            "静かな世界を塗り替える\n\n"
+            "[chorus]\n"
+            "今すぐ夜空へ飛び出そう\n"
+            "きらめく音が二人を結ぶ\n"
+            "巡る季節のその先まで\n"
+            "この瞬間を抱きしめて"
+        ),
+    ],
+}
+
+
 def _build_lyric_messages(
-    prompt: str, theme: str | None, language: str = "english", tokenizer=None
+    prompt: str,
+    theme: str | None,
+    language: str = "english",
+    tokenizer=None,
+    song_index: int = 0,
+    avoid_lines: list[str] | None = None,
 ) -> list[dict[str, str]]:
     lang = _normalize_language(language)
     lang_cfg = _LANGUAGE_CONFIG[lang]
     safe_prompt = _sanitize_user_text(prompt, tokenizer=tokenizer)
     safe_theme = _sanitize_user_text(theme, tokenizer=tokenizer)
+    angles = _SONG_ANGLES[lang]
+    angle = angles[song_index % len(angles)]
     user_prompt = f"{lang_cfg['user_prefix']}: {safe_prompt}"
     if safe_theme:
         user_prompt += f"\n{lang_cfg['theme_prefix']}: {safe_theme}"
+    if lang == "chinese":
+        user_prompt += f"\n意象灵感: {angle}"
+    elif lang == "japanese":
+        user_prompt += f"\nイメージ: {angle}"
+    else:
+        user_prompt += f"\nImagery angle: {angle}"
+    if avoid_lines:
+        safe_avoid = [
+            _sanitize_user_text(line, tokenizer=tokenizer)
+            for line in avoid_lines
+            if line and line.strip()
+        ]
+        safe_avoid = [line for line in safe_avoid if line][:4]
+        if safe_avoid:
+            joined = " / ".join(safe_avoid)
+            if lang == "chinese":
+                user_prompt += f"\n请创作与之前完全不同的新歌词，不要重复这些句子：{joined}"
+            elif lang == "japanese":
+                user_prompt += f"\n前の曲とは全く違う新しい歌詞にして、次のフレーズは使わないでください：{joined}"
+            else:
+                user_prompt += f"\nWrite completely new lyrics different from previous songs. Do not repeat: {joined}"
     if lang_cfg["user_suffix"]:
         user_prompt += lang_cfg["user_suffix"]
     return [
@@ -281,47 +521,30 @@ def _matches_language(lyrics: str, language: str) -> bool:
     )
 
 
-def _fallback_lyrics(prompt: str, theme: str | None, language: str = "english") -> str:
+def _fallback_lyrics(
+    prompt: str, theme: str | None, language: str = "english", index: int = 0
+) -> str:
     lang = _normalize_language(language)
-    if lang == "chinese":
-        return (
-            "[verse]\n"
-            "霓虹在雨夜里缓缓闪烁\n"
-            "微弱的信号穿过沉默\n"
-            "每道光影都藏着回忆\n"
-            "在城市尽头轻轻呼唤\n\n"
-            "[chorus]\n"
-            "守住今晚流动的频率\n"
-            "让回声带我们远行\n"
-            "在雨幕与星火之间\n"
-            "所有旋律都回到你身边"
-        )
-    if lang == "japanese":
-        return (
-            "[verse]\n"
-            "雨のネオンが静かに揺れて\n"
-            "遠いノイズが夜を包む\n"
-            "記憶の欠片が光るたび\n"
-            "街の鼓動が胸に響く\n\n"
-            "[chorus]\n"
-            "今夜の周波数を離さないで\n"
-            "響くエコーが風に溶ける\n"
-            "濡れたアスファルトの向こう\n"
-            "すべての波が君へ帰る"
-        )
-    subject = (theme or prompt or "midnight").strip()
-    return (
-        "[verse]\n"
-        f"Signals fading through {subject}\n"
-        "Static glowing in the dark\n"
-        "Every shadow holds a memory\n"
-        "Waiting for a quiet spark\n\n"
-        "[chorus]\n"
-        "Hold the frequency tonight\n"
-        "Let the echo carry through\n"
-        "Underneath the neon sky\n"
-        "Every wave returns to you"
-    )
+    pool = _FALLBACK_POOLS[lang]
+    template = pool[index % len(pool)]
+    if lang == "english":
+        subject = (theme or prompt or "midnight").strip()
+        return template.format(subject=subject)
+    return template
+
+
+def _first_lyric_line(lyrics: str) -> str:
+    for line in lyrics.splitlines():
+        stripped = line.strip()
+        if stripped and not (stripped.startswith("[") and stripped.endswith("]")):
+            return stripped
+    return ""
+
+
+def _normalize_lyrics_key(lyrics: str) -> str:
+    """Normalize lyrics for duplicate detection, ignoring case, whitespace, and punctuation."""
+    normalized = unicodedata.normalize("NFKC", lyrics).casefold()
+    return "".join(ch for ch in normalized if ch.isalnum())
 
 
 class LyricGenerator:
@@ -334,8 +557,65 @@ class LyricGenerator:
         self._lock = threading.Lock()
         self._loading = False
         self._ready = threading.Event()
+        self._load_done = threading.Event()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lyrics")
         self._in_flight = None
+        self._song_index = 0
+        self._fallback_index: dict[str, int] = {}
+        self._recent_lyrics: dict[str, deque[str]] = {}
+        self._recent_lines: dict[str, deque[str]] = {}
+
+    def preload(self, torch):
+        """Start loading the CPU lyric model in the background immediately."""
+        self._trigger_load(torch)
+
+    def _next_fallback(self, prompt: str, theme: str | None, lang: str) -> str:
+        pool_size = len(_FALLBACK_POOLS[lang])
+        with self._lock:
+            recent = self._recent_lyrics.get(lang)
+            start_idx = self._fallback_index.get(lang, 0)
+            chosen = None
+            chosen_idx = start_idx
+            for offset in range(pool_size):
+                idx = start_idx + offset
+                candidate = _fallback_lyrics(prompt, theme, lang, index=idx)
+                key = _normalize_lyrics_key(candidate)
+                if not recent or key not in recent:
+                    chosen = candidate
+                    chosen_idx = idx
+                    break
+            if chosen is None:
+                # All pool entries were recently used; pick one different from the most recent.
+                last_key = recent[-1] if recent else None
+                for offset in range(pool_size):
+                    idx = start_idx + offset
+                    candidate = _fallback_lyrics(prompt, theme, lang, index=idx)
+                    if _normalize_lyrics_key(candidate) != last_key:
+                        chosen = candidate
+                        chosen_idx = idx
+                        break
+                if chosen is None:
+                    chosen = _fallback_lyrics(prompt, theme, lang, index=start_idx)
+                    chosen_idx = start_idx
+            self._fallback_index[lang] = chosen_idx + 1
+        self._record_lyrics(lang, chosen)
+        return chosen
+
+    def _record_lyrics(self, lang: str, lyrics: str):
+        key = _normalize_lyrics_key(lyrics)
+        with self._lock:
+            recent = self._recent_lyrics.setdefault(lang, deque(maxlen=6))
+            recent.append(key)
+            first_line = _first_lyric_line(lyrics)
+            if first_line:
+                lines = self._recent_lines.setdefault(lang, deque(maxlen=4))
+                lines.append(first_line)
+
+    def _is_recent_duplicate(self, lang: str, lyrics: str) -> bool:
+        key = _normalize_lyrics_key(lyrics)
+        with self._lock:
+            recent = self._recent_lyrics.get(lang)
+            return bool(recent and key in recent)
 
     def _load_background(self, torch):
         try:
@@ -357,12 +637,14 @@ class LyricGenerator:
         finally:
             with self._lock:
                 self._loading = False
+            self._load_done.set()
 
     def _trigger_load(self, torch):
         with self._lock:
             if self._ready.is_set() or self._loading:
                 return
             self._loading = True
+            self._load_done.clear()
         threading.Thread(
             target=self._load_background,
             args=(torch,),
@@ -371,11 +653,34 @@ class LyricGenerator:
         ).start()
 
     def _generate_sync(
-        self, torch, prompt: str, theme: str | None, language: str = "english"
-    ) -> str:
+        self,
+        torch,
+        prompt: str,
+        theme: str | None,
+        language: str = "english",
+        song_index: int = 0,
+        avoid_lines: list[str] | None = None,
+        deadline: float | None = None,
+    ) -> str | None:
         lang = _normalize_language(language)
-        messages = _build_lyric_messages(prompt, theme, lang, tokenizer=self._tokenizer)
-        raw, truncated = self._complete(torch, messages, LYRIC_MAX_NEW_TOKENS, 0.85, self._timeout)
+        messages = _build_lyric_messages(
+            prompt,
+            theme,
+            lang,
+            tokenizer=self._tokenizer,
+            song_index=song_index,
+            avoid_lines=avoid_lines,
+        )
+        raw, truncated = self._complete(
+            torch,
+            messages,
+            LYRIC_MAX_NEW_TOKENS,
+            0.9,
+            self._timeout,
+            top_p=0.92,
+            repetition_penalty=1.12,
+            deadline=deadline,
+        )
         cleaned = _clean_lyrics(raw, truncated=truncated, language=lang)
         if (
             not cleaned
@@ -383,23 +688,41 @@ class LyricGenerator:
             or not _has_verse_and_chorus(cleaned)
             or not _matches_language(cleaned, lang)
         ):
-            return _fallback_lyrics(prompt, theme, lang)
+            return None
         return cleaned
 
-    def _complete(self, torch, messages, token_limit, temperature, time_limit, opening=""):
+    def _complete(
+        self,
+        torch,
+        messages,
+        token_limit,
+        temperature,
+        time_limit,
+        opening="",
+        top_p=0.9,
+        repetition_penalty=1.0,
+        deadline: float | None = None,
+    ):
         torch.init_num_threads()
         text = self._tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
         inputs = self._tokenizer(text + opening, return_tensors="pt")
+        if deadline is not None:
+            effective_time_limit = deadline - time.monotonic()
+            if effective_time_limit <= 0:
+                return "", False
+        else:
+            effective_time_limit = time_limit
         with torch.inference_mode():
             out = self._model.generate(
                 **inputs,
                 max_new_tokens=token_limit,
-                max_time=time_limit,
+                max_time=effective_time_limit,
                 do_sample=True,
                 temperature=temperature,
-                top_p=0.9,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
             )
         tokens = out[0][inputs["input_ids"].shape[1] :]
         raw = (opening + self._tokenizer.decode(tokens, skip_special_tokens=True)).strip()
@@ -424,19 +747,58 @@ class LyricGenerator:
     ) -> tuple[str, float]:
         lang = _normalize_language(language)
         start = time.monotonic()
+        if not self._ready.is_set():
+            self._trigger_load(torch)
+            wait_budget = min(self._timeout * 0.4, 6.0)
+            self._load_done.wait(timeout=wait_budget)
+            if not self._ready.is_set():
+                return self._next_fallback(prompt, theme, lang), round(
+                    time.monotonic() - start, 3
+                )
+
+        deadline = start + self._timeout
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0.1:
+            return self._next_fallback(prompt, theme, lang), round(
+                time.monotonic() - start, 3
+            )
+
+        with self._lock:
+            song_index = self._song_index
+            self._song_index += 1
+            avoid_lines = list(self._recent_lines.get(lang, ()))
+
+        # Reserve a safety margin so cooperative max_time exits before the outer wait expires.
+        safety_margin = min(1.0, remaining_timeout * 0.25)
+        inner_deadline = deadline - safety_margin
         try:
-            future = self._submit(torch, self._generate_sync, prompt, theme, lang)
-            cleaned = future.result(timeout=self._timeout)
+            future = self._submit(
+                torch,
+                self._generate_sync,
+                prompt,
+                theme,
+                lang,
+                song_index,
+                avoid_lines,
+                inner_deadline,
+            )
+            cleaned = future.result(timeout=max(0.05, deadline - time.monotonic()))
         except FutureTimeout:
             print(
                 f"Lyric generation exceeded {self._timeout:.1f}s, using fallback",
                 file=sys.stderr,
                 flush=True,
             )
-            cleaned = _fallback_lyrics(prompt, theme, lang)
+            cleaned = None
         except Exception as exc:  # noqa: BLE001 - lyrics have a fallback for any text inference failure.
             print(f"Lyric generation fallback: {exc}", file=sys.stderr, flush=True)
-            cleaned = _fallback_lyrics(prompt, theme, lang)
+            cleaned = None
+
+        if cleaned is None or self._is_recent_duplicate(lang, cleaned):
+            return self._next_fallback(prompt, theme, lang), round(
+                time.monotonic() - start, 3
+            )
+        self._record_lyrics(lang, cleaned)
         return cleaned, round(time.monotonic() - start, 3)
 
 
@@ -554,6 +916,7 @@ def main():
             send({"type": "error", "message": str(exc)})
             raise
         lyric_gen = LyricGenerator()
+        lyric_gen.preload(torch)
         dj_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="radio-dj")
         dj_future = None
 
@@ -573,7 +936,6 @@ def main():
             except Exception as exc:  # noqa: BLE001 - any speech failure skips this slot.
                 print(f"Radio DJ skipped: {exc}", file=sys.stderr, flush=True)
             send(reply, pcm)
-
         send({
             "type": "ready",
             "model": "ACE-Step 1.5 Turbo",
