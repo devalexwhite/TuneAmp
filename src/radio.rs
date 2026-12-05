@@ -945,6 +945,85 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
     }
 
     #[tokio::test]
+    async fn instrumental_dj_break_fades_out_and_fades_in_smoothly() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("worker.py");
+        std::fs::write(&script, TEST_WORKER).unwrap();
+        let mut worker = Worker::start(&WorkerConfig {
+            python: "python3".into(),
+            script,
+        })
+        .unwrap();
+        worker.ready().await.unwrap();
+        let shutdown = CancellationToken::new();
+        let (mut station, queue) = Station::new(
+            1,
+            "Synthwave".into(),
+            false,
+            LyricLanguage::English,
+            None,
+            shutdown.child_token(),
+        );
+        let memory = directory.path().join("memory.md");
+        Arc::get_mut(&mut station).unwrap().memory_path = memory;
+        station.set_dj(true);
+        advance_to_dj_track(&station);
+        let mut listener = station.audio.subscribe();
+        let broadcast = tokio::spawn(audio::broadcast(station.clone(), queue));
+
+        let make_tone = |freq_hz: f32, tenths: usize| {
+            let mut pcm = Vec::new();
+            for frame in 0..SAMPLE_RATE * tenths / 10 {
+                let t = frame as f32 / SAMPLE_RATE as f32;
+                let sample = 0.25 * (std::f32::consts::TAU * freq_hz * t).sin();
+                pcm.extend_from_slice(&sample.to_le_bytes());
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+            Segment { pcm, lyrics: None }
+        };
+        station.segments.send(make_tone(250.0, 26)).await.unwrap();
+        station.segments.send(make_tone(350.0, 40)).await.unwrap();
+        let job = timeout(Duration::from_secs(2), station.next_dj_job())
+            .await
+            .unwrap()
+            .unwrap();
+        worker.prepare_dj(job).await.unwrap();
+
+        // 2.6s track 1 + 10.0s DJ + 2.6s track 2 = 15.2s (~243 kB at 128 kbps).
+        let mut mp3 = Vec::new();
+        timeout(Duration::from_secs(18), async {
+            while mp3.len() < 230_000 {
+                mp3.extend_from_slice(&listener.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.cancel();
+        broadcast.await.unwrap();
+        worker.stop().await;
+
+        let decoded = decode_mp3(mp3).await;
+        // Track 1 (250 Hz) fades out smoothly between 0.6s and 2.6s.
+        let out_early = tone_level(&decoded, 80, 250.0);
+        let out_mid = tone_level(&decoded, 160, 250.0);
+        let out_late = tone_level(&decoded, 240, 250.0);
+        assert!(
+            out_early > out_mid && out_mid > out_late,
+            "expected smooth outgoing fade-out: early={out_early}, mid={out_mid}, late={out_late}"
+        );
+        // DJ break (500 Hz) plays cleanly in the middle.
+        assert!(tone_level(&decoded, 500, 500.0) > 0.17);
+        // Track 2 (350 Hz) starts at 12.6s and fades in smoothly over 1.5s.
+        let in_early = tone_level(&decoded, 1270, 350.0);
+        let in_mid = tone_level(&decoded, 1335, 350.0);
+        let in_full = tone_level(&decoded, 1420, 350.0);
+        assert!(
+            in_early < in_mid && in_mid < in_full,
+            "expected smooth incoming fade-in: early={in_early}, mid={in_mid}, full={in_full}"
+        );
+    }
+
+    #[tokio::test]
     async fn delayed_stream_body_keeps_both_vocal_openings_through_mp3() {
         let shutdown = CancellationToken::new();
         let radio = Arc::new(Radio::new(shutdown.clone()));

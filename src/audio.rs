@@ -17,6 +17,12 @@ use crate::{
 
 const FADE_FRAMES: usize = SAMPLE_RATE * 2;
 const FADE_BYTES: usize = FADE_FRAMES * FRAME_BYTES;
+const DJ_EDGE_FADE_FRAMES: usize = SAMPLE_RATE / 20; // 50 ms soft speech edge envelope.
+const DJ_EDGE_FADE_BYTES: usize = DJ_EDGE_FADE_FRAMES * FRAME_BYTES;
+const DJ_INSTRUMENTAL_FADE_IN_FRAMES: usize = SAMPLE_RATE * 3 / 2; // 1.5 s smooth music return.
+const DJ_INSTRUMENTAL_FADE_IN_BYTES: usize = DJ_INSTRUMENTAL_FADE_IN_FRAMES * FRAME_BYTES;
+const DJ_VOCAL_DECLICK_FRAMES: usize = SAMPLE_RATE * 3 / 100; // 30 ms de-click without clipping quiet vocals.
+const DJ_VOCAL_DECLICK_BYTES: usize = DJ_VOCAL_DECLICK_FRAMES * FRAME_BYTES;
 const CHUNK_FRAMES: usize = SAMPLE_RATE / 10;
 const CHUNK_BYTES: usize = CHUNK_FRAMES * FRAME_BYTES;
 const METER_BYTES: usize = SAMPLE_RATE / 20 * FRAME_BYTES;
@@ -341,17 +347,14 @@ async fn mix(
             },
         };
         let tail = &current.pcm[current.pcm.len() - FADE_BYTES..];
-        overlap = if let Some(break_audio) = station.finish_track(slot) {
+        overlap = if let Some(mut break_audio) = station.finish_track(slot) {
             transition.fill(0);
             crossfade(tail, &mut transition);
             writer.send(station, &transition).await?;
+            apply_dj_envelope(&mut break_audio.pcm);
             writer.send(station, &break_audio.pcm).await?;
             station.finish_dj(break_audio.lore);
-            if !station.vocals {
-                let head = &mut incoming.pcm[..CHUNK_BYTES * 3];
-                transition[..head.len()].fill(0);
-                crossfade(&transition[..head.len()], head);
-            }
+            apply_post_dj_fade_in(&mut incoming.pcm, station.vocals);
             0
         } else if station.vocals {
             // Overlap vocal clips only across digital silence. Quiet audio
@@ -422,6 +425,9 @@ fn crossfade(tail: &[u8], head: &mut [u8]) {
     let (tail, _) = tail.as_chunks::<FRAME_BYTES>();
     let (head, _) = head.as_chunks_mut::<FRAME_BYTES>();
     let frames = head.len();
+    if frames <= 1 {
+        return;
+    }
     for (index, (old, new)) in tail.iter().zip(head).enumerate() {
         let progress = index as f32 / (frames - 1) as f32;
         let gain = (1.0 - (progress * std::f32::consts::PI).cos()) * 0.5;
@@ -434,6 +440,71 @@ fn crossfade(tail: &[u8], head: &mut [u8]) {
             let from = f32::from_le_bytes(*old);
             let to = f32::from_le_bytes(*new);
             *new = (from * (1.0 - gain) + to * gain).to_le_bytes();
+        }
+    }
+}
+
+/// Apply a smooth raised-cosine fade-in from silence over the entire slice.
+fn fade_in(pcm: &mut [u8]) {
+    let (frames, _) = pcm.as_chunks_mut::<FRAME_BYTES>();
+    let len = frames.len();
+    if len <= 1 {
+        return;
+    }
+    for (index, frame) in frames.iter_mut().enumerate() {
+        let progress = index as f32 / (len - 1) as f32;
+        let gain = (1.0 - (progress * PI).cos()) * 0.5;
+        for sample in frame.as_chunks_mut::<4>().0 {
+            let value = f32::from_le_bytes(*sample);
+            *sample = (value * gain).to_le_bytes();
+        }
+    }
+}
+
+/// Apply a smooth raised-cosine fade-out to silence over the entire slice.
+fn fade_out(pcm: &mut [u8]) {
+    let (frames, _) = pcm.as_chunks_mut::<FRAME_BYTES>();
+    let len = frames.len();
+    if len <= 1 {
+        return;
+    }
+    for (index, frame) in frames.iter_mut().enumerate() {
+        let progress = index as f32 / (len - 1) as f32;
+        let gain = (1.0 + (progress * PI).cos()) * 0.5;
+        for sample in frame.as_chunks_mut::<4>().0 {
+            let value = f32::from_le_bytes(*sample);
+            *sample = (value * gain).to_le_bytes();
+        }
+    }
+}
+
+/// Apply soft cosine fade-in and fade-out edges to a DJ speech clip so speech
+/// never clicks or pops at the boundaries.
+fn apply_dj_envelope(pcm: &mut [u8]) {
+    let half = (pcm.len() / 2 / FRAME_BYTES) * FRAME_BYTES;
+    let edge = DJ_EDGE_FADE_BYTES.min(half);
+    if edge >= FRAME_BYTES * 2 {
+        fade_in(&mut pcm[..edge]);
+        let start = pcm.len() - edge;
+        fade_out(&mut pcm[start..]);
+    }
+}
+
+/// Smoothly bring incoming music back in after a DJ break.
+/// Instrumental tracks use a 1.5 s cosine ramp; vocal tracks use a 30 ms
+/// de-click ramp after any leading silence so quiet vocal openings stay intact.
+fn apply_post_dj_fade_in(pcm: &mut [u8], vocals: bool) {
+    if vocals {
+        let start = silent_prefix(pcm);
+        let remaining = pcm.len().saturating_sub(start);
+        let fade_len = DJ_VOCAL_DECLICK_BYTES.min(remaining);
+        if fade_len >= FRAME_BYTES * 2 {
+            fade_in(&mut pcm[start..start + fade_len]);
+        }
+    } else {
+        let fade_len = DJ_INSTRUMENTAL_FADE_IN_BYTES.min(pcm.len());
+        if fade_len >= FRAME_BYTES * 2 {
+            fade_in(&mut pcm[..fade_len]);
         }
     }
 }
@@ -643,6 +714,89 @@ mod tests {
         assert!(
             high.high > high.mid + 0.35,
             "expected LR4 mid LPF to attenuate 5000 Hz sine, got {high:?}"
+        );
+    }
+
+    fn frame_left(pcm: &[u8], frame: usize) -> f32 {
+        let offset = frame * FRAME_BYTES;
+        f32::from_le_bytes(pcm[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn dj_envelope_ramps_smoothly_at_both_edges_without_discontinuities() {
+        let frames = SAMPLE_RATE; // 1 second constant 0.5 signal
+        let mut pcm: Vec<u8> = std::iter::repeat_n(0.5_f32, frames * 2)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+
+        apply_dj_envelope(&mut pcm);
+
+        assert!(frame_left(&pcm, 0).abs() < 1e-6, "start should be 0.0");
+        assert!(
+            frame_left(&pcm, frames - 1).abs() < 1e-6,
+            "end should be 0.0"
+        );
+        let mid_edge = DJ_EDGE_FADE_FRAMES / 2;
+        assert!(
+            (frame_left(&pcm, mid_edge) - 0.25).abs() < 0.01,
+            "midpoint of fade-in should be ~0.25"
+        );
+        assert!(
+            (frame_left(&pcm, frames / 2) - 0.5).abs() < 1e-6,
+            "interior should remain at full gain"
+        );
+        assert!(
+            (frame_left(&pcm, frames - 1 - mid_edge) - 0.25).abs() < 0.01,
+            "midpoint of fade-out should be ~0.25"
+        );
+
+        let mut max_step = 0.0_f32;
+        for i in 1..frames {
+            let a = frame_left(&pcm, i - 1);
+            let b = frame_left(&pcm, i);
+            assert!(a.is_finite() && b.is_finite());
+            max_step = max_step.max((b - a).abs());
+        }
+        assert!(
+            max_step < 0.002,
+            "expected no abrupt step discontinuity, got max_step={max_step}"
+        );
+    }
+
+    #[test]
+    fn post_dj_fade_in_ramps_instrumental_over_1_5s_and_preserves_quiet_vocal_openings() {
+        let frames = SAMPLE_RATE * 2;
+        let mut instrumental: Vec<u8> = std::iter::repeat_n(0.4_f32, frames * 2)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+
+        apply_post_dj_fade_in(&mut instrumental, false);
+
+        assert!(frame_left(&instrumental, 0).abs() < 1e-6);
+        let mid = DJ_INSTRUMENTAL_FADE_IN_FRAMES / 2;
+        assert!(
+            (frame_left(&instrumental, mid) - 0.2).abs() < 0.01,
+            "expected ~0.2 at 0.75s, got {}",
+            frame_left(&instrumental, mid)
+        );
+        assert!(
+            (frame_left(&instrumental, DJ_INSTRUMENTAL_FADE_IN_FRAMES) - 0.4).abs() < 1e-6,
+            "expected full gain at 1.5s"
+        );
+
+        // Vocal clip: 100 ms leading silence followed by quiet 0.005 vocal opening.
+        let leading = SAMPLE_RATE / 10;
+        let mut vocal = vec![0_u8; leading * FRAME_BYTES];
+        vocal.extend(
+            std::iter::repeat_n(0.005_f32, (frames - leading) * 2).flat_map(f32::to_le_bytes),
+        );
+
+        apply_post_dj_fade_in(&mut vocal, true);
+
+        assert_eq!(frame_left(&vocal, leading), 0.0);
+        assert!(
+            (frame_left(&vocal, leading + DJ_VOCAL_DECLICK_FRAMES) - 0.005).abs() < 1e-6,
+            "quiet vocal opening should reach full gain right after 30 ms de-click"
         );
     }
 }
