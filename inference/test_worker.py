@@ -261,7 +261,9 @@ class WorkerTests(unittest.TestCase):
         gen = worker.LyricGenerator(timeout_seconds=2.0)
         gen._ready.set()
 
-        def fake_generate_sync(_torch, prompt, theme, lang, song_index=0, avoid_lines=None):
+        def fake_generate_sync(
+            _torch, prompt, theme, lang, song_index=0, avoid_lines=None, time_limit=None
+        ):
             messages = worker._build_lyric_messages(
                 prompt, theme, lang, song_index=song_index, avoid_lines=avoid_lines
             )
@@ -287,6 +289,70 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(seen_calls[2][0], 2)
         self.assertIn("Neon rain on silver glass", seen_calls[1][1])
         self.assertNotEqual(seen_calls[0][2], seen_calls[1][2])
+
+    def test_duplicate_check_ignores_punctuation_and_fallback_never_repeats_recent_lyric(self):
+        for lang in ("english", "chinese", "japanese"):
+            gen = worker.LyricGenerator(timeout_seconds=2.0)
+            gen._ready.set()
+            fb0 = worker._fallback_lyrics("synthwave", "midnight", lang, index=0)
+            # Punctuation/whitespace/case-only variant of fb0
+            punct_variant = "\n".join(
+                (line.upper() + "!!" if lang == "english" else line + "。")
+                if line and not line.startswith("[")
+                else line
+                for line in fb0.splitlines()
+            )
+            outputs = [fb0, punct_variant]
+            gen._generate_sync = lambda *_args, _out=outputs: _out.pop(0)
+
+            first, _ = gen.generate(None, "synthwave", "midnight", lang)
+            second, _ = gen.generate(None, "synthwave", "midnight", lang)
+
+            self.assertEqual(first, fb0)
+            self.assertNotEqual(
+                worker._normalize_lyrics_key(first),
+                worker._normalize_lyrics_key(second),
+                f"{lang} fallback or punctuation-only repeat duplicated recent lyric",
+            )
+
+    def test_remaining_time_budget_propagates_after_load_wait_and_keeps_executor_free(self):
+        import threading
+        import time
+
+        gen = worker.LyricGenerator(timeout_seconds=1.5)
+        seen_time_limits = []
+
+        def delayed_load(_torch):
+            def _finish():
+                time.sleep(0.25)
+                gen._ready.set()
+                gen._load_done.set()
+
+            threading.Thread(target=_finish, daemon=True).start()
+
+        gen._trigger_load = delayed_load
+
+        def fake_complete(_torch, _messages, _token_limit, _temperature, time_limit, opening="", **_kw):
+            seen_time_limits.append(time_limit)
+            if opening:
+                return (opening + "Welcome back to the late-night frequency.", False)
+            return (
+                "[verse]\nNeon rain on silver glass\nQuiet pulse of midnight\n\n"
+                "[chorus]\nHold the skyline tonight\nLet the rhythm carry on",
+                False,
+            )
+
+        gen._complete = fake_complete
+
+        lyrics, _ = gen.generate(None, "synthwave", None, "english")
+        self.assertIn("[verse]", lyrics)
+        self.assertEqual(len(seen_time_limits), 1)
+        self.assertLess(seen_time_limits[0], 1.3)
+        self.assertGreater(seen_time_limits[0], 0.05)
+
+        # Shared executor must be free for Radio DJ immediately after generate() returns.
+        dj_script = gen.complete_dj(None, [{"role": "user", "content": "hi"}], "DJ: ")
+        self.assertTrue(dj_script.startswith("DJ: "))
 
 
 if __name__ == "__main__":

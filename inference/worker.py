@@ -541,6 +541,12 @@ def _first_lyric_line(lyrics: str) -> str:
     return ""
 
 
+def _normalize_lyrics_key(lyrics: str) -> str:
+    """Normalize lyrics for duplicate detection, ignoring case, whitespace, and punctuation."""
+    normalized = unicodedata.normalize("NFKC", lyrics).casefold()
+    return "".join(ch for ch in normalized if ch.isalnum())
+
+
 class LyricGenerator:
     """Share one background-loaded CPU text model between lyrics and Radio DJ."""
 
@@ -564,26 +570,52 @@ class LyricGenerator:
         self._trigger_load(torch)
 
     def _next_fallback(self, prompt: str, theme: str | None, lang: str) -> str:
+        pool_size = len(_FALLBACK_POOLS[lang])
         with self._lock:
-            idx = self._fallback_index.get(lang, 0)
-            self._fallback_index[lang] = idx + 1
-        lyrics = _fallback_lyrics(prompt, theme, lang, index=idx)
-        self._record_lyrics(lang, lyrics)
-        return lyrics
+            recent = self._recent_lyrics.get(lang)
+            start_idx = self._fallback_index.get(lang, 0)
+            chosen = None
+            chosen_idx = start_idx
+            for offset in range(pool_size):
+                idx = start_idx + offset
+                candidate = _fallback_lyrics(prompt, theme, lang, index=idx)
+                key = _normalize_lyrics_key(candidate)
+                if not recent or key not in recent:
+                    chosen = candidate
+                    chosen_idx = idx
+                    break
+            if chosen is None:
+                # All pool entries were recently used; pick one different from the most recent.
+                last_key = recent[-1] if recent else None
+                for offset in range(pool_size):
+                    idx = start_idx + offset
+                    candidate = _fallback_lyrics(prompt, theme, lang, index=idx)
+                    if _normalize_lyrics_key(candidate) != last_key:
+                        chosen = candidate
+                        chosen_idx = idx
+                        break
+                if chosen is None:
+                    chosen = _fallback_lyrics(prompt, theme, lang, index=start_idx)
+                    chosen_idx = start_idx
+            self._fallback_index[lang] = chosen_idx + 1
+        self._record_lyrics(lang, chosen)
+        return chosen
 
     def _record_lyrics(self, lang: str, lyrics: str):
+        key = _normalize_lyrics_key(lyrics)
         with self._lock:
             recent = self._recent_lyrics.setdefault(lang, deque(maxlen=6))
-            recent.append(lyrics)
+            recent.append(key)
             first_line = _first_lyric_line(lyrics)
             if first_line:
                 lines = self._recent_lines.setdefault(lang, deque(maxlen=4))
                 lines.append(first_line)
 
     def _is_recent_duplicate(self, lang: str, lyrics: str) -> bool:
+        key = _normalize_lyrics_key(lyrics)
         with self._lock:
             recent = self._recent_lyrics.get(lang)
-            return bool(recent and lyrics in recent)
+            return bool(recent and key in recent)
 
     def _load_background(self, torch):
         try:
@@ -628,6 +660,7 @@ class LyricGenerator:
         language: str = "english",
         song_index: int = 0,
         avoid_lines: list[str] | None = None,
+        time_limit: float | None = None,
     ) -> str | None:
         lang = _normalize_language(language)
         messages = _build_lyric_messages(
@@ -638,12 +671,13 @@ class LyricGenerator:
             song_index=song_index,
             avoid_lines=avoid_lines,
         )
+        effective_limit = self._timeout if time_limit is None else time_limit
         raw, truncated = self._complete(
             torch,
             messages,
             LYRIC_MAX_NEW_TOKENS,
             0.9,
-            self._timeout,
+            effective_limit,
             top_p=0.92,
             repetition_penalty=1.12,
         )
@@ -715,12 +749,22 @@ class LyricGenerator:
                     time.monotonic() - start, 3
                 )
 
+        remaining_timeout = self._timeout - (time.monotonic() - start)
+        if remaining_timeout <= 0.1:
+            return self._next_fallback(prompt, theme, lang), round(
+                time.monotonic() - start, 3
+            )
+
         with self._lock:
             song_index = self._song_index
             self._song_index += 1
             avoid_lines = list(self._recent_lines.get(lang, ()))
 
-        remaining_timeout = max(1.0, self._timeout - (time.monotonic() - start))
+        gen_time_limit = (
+            max(0.1, remaining_timeout - 0.5)
+            if remaining_timeout > 0.6
+            else max(0.05, remaining_timeout * 0.8)
+        )
         try:
             future = self._submit(
                 torch,
@@ -730,6 +774,7 @@ class LyricGenerator:
                 lang,
                 song_index,
                 avoid_lines,
+                gen_time_limit,
             )
             cleaned = future.result(timeout=remaining_timeout)
         except FutureTimeout:
