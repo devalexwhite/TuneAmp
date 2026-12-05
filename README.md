@@ -32,6 +32,28 @@ Retuning closes the previous stream and discards its buffer. When the last liste
 - `GET /api/status` returns the engine and current station status, including segment timing, peak CUDA allocator memory, and transition counts.
 - `GET /api/stream/{station_id}` starts a chunked MP3 response for the current station. Connect as soon as tuning returns the ID, including during engine warm-up.
 
+## Radio DJ
+
+Download a local English [Piper voice](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/CLI.md#install) once after setting up the inference environment.
+
+```sh
+voice_dir="${XDG_DATA_HOME:-$HOME/.local/share}/tuneamp/voices"
+mkdir -p "$voice_dir"
+uv run --locked python -m piper.download_voices --download-dir "$voice_dir" en_US-ryan-medium
+```
+
+TuneAmp defaults to [Ryan Medium](https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/ryan/medium). Set `TUNEAMP_DJ_VOICE` to another local English `.onnx` voice file with its matching `.onnx.json` beside it.
+
+Turn on **Radio DJ** in the tuner to hear a 10–25 second late-night break after a randomly chosen 10–20 finished songs. The toggle controls the shared station and can be changed while listening. Turning it off cancels pending breaks and lets speech already on air finish. Turning it back on starts a fresh count.
+
+The DJ shares the CPU Qwen model used for lyrics. Piper runs on the CPU and TuneAmp includes the mastered speech in the same 48 kHz stereo MP3 stream as music. A slow or unavailable script model uses prewritten banter. If the voice is unavailable or a break misses its slot, the station goes straight into the next song.
+
+After a break finishes, TuneAmp saves a short lore note to `${XDG_STATE_HOME:-$HOME/.local/state}/tuneamp/memory.md`. Set `TUNEAMP_DJ_MEMORY` to use a different path. New scripts read the most recent notes and TuneAmp keeps the Markdown file to 4 KiB. Each append locks the file and replaces it atomically.
+
+- Enable the DJ at tune time with `"radio_dj":true` in `POST /api/station`.
+- Change the live setting with `PUT /api/station/{station_id}/dj` and `{"enabled":true}` or `{"enabled":false}`.
+- `GET /api/status` includes `station.radio_dj` and `station.dj_transcript` while a break is on air.
+
 ## Install as a user service
 
 From the main checkout at `/home/aaw/Projects/TuneAmp`:

@@ -54,7 +54,7 @@ class WorkerTests(unittest.TestCase):
                 return FakeArray()
 
         class FakeOutput:
-            audios = [FakeAudio()]
+            audios = (FakeAudio(),)
 
         def fake_pipe(**kwargs):
             captured.update(kwargs)
@@ -201,7 +201,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_neutralizes_qwen_special_tokens_in_genre_and_theme(self):
         class FakeTokenizer:
-            all_special_tokens = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
+            all_special_tokens = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
 
             def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
                 parts = []
