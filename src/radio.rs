@@ -70,6 +70,7 @@ struct StationStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     current_lyrics: Option<String>,
     radio_dj: bool,
+    dj_frequency: dj::Frequency,
     #[serde(skip_serializing_if = "Option::is_none")]
     dj_transcript: Option<String>,
     phase: Phase,
@@ -147,6 +148,7 @@ impl Station {
             lyric_theme: lyric_theme.clone(),
             current_lyrics: None,
             radio_dj: false,
+            dj_frequency: dj::Frequency::default(),
             dj_transcript: None,
             phase: Phase::Standby,
             segments_generated: 0,
@@ -241,10 +243,12 @@ impl Station {
         self.status.lock().unwrap().transitions += 1;
     }
 
-    fn set_dj(&self, enabled: bool) {
+    fn set_dj(&self, enabled: Option<bool>, frequency: Option<dj::Frequency>) {
         let mut cadence = self.dj_cadence.lock().unwrap();
-        cadence.set(enabled);
-        self.status.lock().unwrap().radio_dj = enabled;
+        let settings = cadence.set(enabled, frequency);
+        let mut status = self.status.lock().unwrap();
+        status.radio_dj = settings.enabled;
+        status.dj_frequency = settings.frequency;
     }
 
     pub fn begin_track(&self, current: &Segment, upcoming: Option<&Segment>) -> Option<DjSlot> {
@@ -268,7 +272,7 @@ impl Station {
     pub fn finish_track(&self, slot: Option<DjSlot>) -> Option<dj::Break> {
         let DjSlot { generation, result } = slot?;
         let mut cadence = self.dj_cadence.lock().unwrap();
-        if !cadence.complete(generation) {
+        if !cadence.complete(generation, result.is_some()) {
             return None;
         }
         // The broadcast can always take the ordinary music transition immediately.
@@ -358,7 +362,10 @@ impl Drop for Listener {
                     self.station.vocals,
                     self.station.lyric_language,
                     self.station.lyric_theme.clone(),
-                    status.radio_dj,
+                    dj::Settings {
+                        enabled: status.radio_dj,
+                        frequency: status.dj_frequency,
+                    },
                 ));
             }
             true
@@ -386,7 +393,7 @@ impl Radio {
         vocals: bool,
         lyric_language: LyricLanguage,
         lyric_theme: Option<String>,
-        radio_dj: bool,
+        dj_settings: dj::Settings,
     ) -> Status {
         let mut tuned = None;
         self.selected.send_modify(|selected| {
@@ -399,7 +406,7 @@ impl Radio {
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let station =
-                self.new_station(id, genre, vocals, lyric_language, lyric_theme, radio_dj);
+                self.new_station(id, genre, vocals, lyric_language, lyric_theme, dj_settings);
             selected.station = Some(station.clone());
             tuned = Some(station);
         });
@@ -413,7 +420,7 @@ impl Radio {
         vocals: bool,
         lyric_language: LyricLanguage,
         lyric_theme: Option<String>,
-        radio_dj: bool,
+        dj_settings: dj::Settings,
     ) -> Arc<Station> {
         let (station, queue) = Station::new(
             id,
@@ -423,18 +430,23 @@ impl Radio {
             lyric_theme,
             self.shutdown.child_token(),
         );
-        station.set_dj(radio_dj);
+        station.set_dj(Some(dj_settings.enabled), Some(dj_settings.frequency));
         tokio::spawn(audio::broadcast(station.clone(), queue));
         station
     }
 
-    pub fn set_dj(&self, id: u64, enabled: bool) -> Option<Status> {
+    pub fn set_dj(
+        &self,
+        id: u64,
+        enabled: Option<bool>,
+        frequency: Option<dj::Frequency>,
+    ) -> Option<Status> {
         let selection = self.selected.borrow();
         let station = selection
             .station
             .as_ref()
             .filter(|station| station.id == id)?;
-        station.set_dj(enabled);
+        station.set_dj(enabled, frequency);
         Some(self.status_for(Some(station)))
     }
 
@@ -716,7 +728,7 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
             false,
             LyricLanguage::English,
             None,
-            false,
+            dj::Settings::default(),
         );
         let id = radio.station().unwrap().id;
         crate::stream_headers(axum::extract::State(radio.clone()), axum::extract::Path(id))
@@ -749,7 +761,7 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
             false,
             LyricLanguage::English,
             None,
-            false,
+            dj::Settings::default(),
         );
         let new_id = radio.station().unwrap().id;
         let mut reconnected = radio.listen(new_id).unwrap();
@@ -813,9 +825,8 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
 
     fn advance_to_dj_track(station: &Station) {
         let mut cadence = station.dj_cadence.lock().unwrap();
-        cadence.set(true);
         while let Some((generation, false)) = cadence.track() {
-            assert!(!cadence.complete(generation));
+            assert!(!cadence.complete(generation, false));
         }
     }
 
@@ -829,7 +840,7 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
             None,
             CancellationToken::new(),
         );
-        station.set_dj(true);
+        station.set_dj(Some(true), None);
         advance_to_dj_track(&station);
         let track = Segment {
             pcm: vec![],
@@ -848,8 +859,8 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
             })
             .ok()
             .unwrap();
-        station.set_dj(false);
-        station.set_dj(true);
+        station.set_dj(Some(false), None);
+        station.set_dj(Some(true), None);
         assert!(station.finish_track(slot).is_none());
         assert!(station.status.lock().unwrap().dj_transcript.is_none());
 
@@ -882,7 +893,7 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
         );
         let memory = directory.path().join("memory.md");
         Arc::get_mut(&mut station).unwrap().memory_path = memory.clone();
-        station.set_dj(true);
+        station.set_dj(Some(true), None);
         advance_to_dj_track(&station);
         let mut listener = station.audio.subscribe();
         let broadcast = tokio::spawn(audio::broadcast(station.clone(), queue));
@@ -914,7 +925,9 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
                 if status.dj_transcript.is_some() && status.radio_dj {
                     assert!(status.current_lyrics.is_none());
                     drop(status);
-                    station.set_dj(false);
+                    station.set_dj(None, Some(dj::Frequency::try_from(5).unwrap()));
+                    assert!(station.status.lock().unwrap().dj_transcript.is_some());
+                    station.set_dj(Some(false), None);
                 }
             }
         })
@@ -953,7 +966,7 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
             true,
             LyricLanguage::English,
             None,
-            false,
+            dj::Settings::default(),
         );
         let station = radio.station().unwrap();
         let mut listener = radio.listen(station.id).unwrap();
@@ -1075,7 +1088,7 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
             true,
             LyricLanguage::English,
             None,
-            false,
+            dj::Settings::default(),
         );
         let station = radio.station().unwrap();
         let _listener = radio.listen(station.id).unwrap();

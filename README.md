@@ -44,15 +44,15 @@ uv run --locked python -m piper.download_voices --download-dir "$voice_dir" en_U
 
 TuneAmp defaults to [Ryan Medium](https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/ryan/medium). Set `TUNEAMP_DJ_VOICE` to another local English `.onnx` voice file with its matching `.onnx.json` beside it.
 
-Turn on **Radio DJ** in the tuner to hear a 10–25 second late-night break after a randomly chosen 10–20 finished songs. The toggle controls the shared station and can be changed while listening. Turning it off cancels pending breaks and lets speech already on air finish. Turning it back on starts a fresh count.
+Turn on **Radio DJ** in the tuner to hear 10–25 second late-night breaks. The **Break frequency** slider sets the range of finished songs between breaks, from 30–40 at the least frequent setting to 3–5 at the most frequent. The default is 10–20 songs. Changes apply to the shared station while listening and keep the songs already counted toward the next break. Turning the DJ off cancels pending breaks and lets speech already on air finish. Turning it back on starts a fresh count.
 
 The DJ shares the CPU Qwen model used for lyrics. Piper runs on the CPU and TuneAmp includes the mastered speech in the same 48 kHz stereo MP3 stream as music. A slow or unavailable script model uses prewritten banter. If the voice is unavailable or a break misses its slot, the station goes straight into the next song.
 
 After a break finishes, TuneAmp saves a short lore note to `${XDG_STATE_HOME:-$HOME/.local/state}/tuneamp/memory.md`. Set `TUNEAMP_DJ_MEMORY` to use a different path. New scripts read the most recent notes and TuneAmp keeps the Markdown file to 4 KiB. Each append locks the file and replaces it atomically.
 
-- Enable the DJ at tune time with `"radio_dj":true` in `POST /api/station`.
-- Change the live setting with `PUT /api/station/{station_id}/dj` and `{"enabled":true}` or `{"enabled":false}`.
-- `GET /api/status` includes `station.radio_dj` and `station.dj_transcript` while a break is on air.
+- Enable the DJ at tune time with `"radio_dj":true` in `POST /api/station`. Set `"dj_frequency"` to an integer from 1 to 5, or omit it for the default of 3.
+- Change the live settings with `PUT /api/station/{station_id}/dj`. Send `{"enabled":true}`, `{"frequency":5}`, or both fields. An omitted field retains its current value.
+- `GET /api/status` includes `station.radio_dj` and `station.dj_frequency`. It includes `station.dj_transcript` while a break is on air.
 
 ## Install as a user service
 

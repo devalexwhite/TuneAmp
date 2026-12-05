@@ -1,56 +1,104 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 const MEMORY_HEADER: &str = "# TuneAmp Radio DJ memory\n\n";
 const MEMORY_BYTES: usize = 4096;
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(try_from = "u8")]
+pub struct Frequency(u8);
+
+impl Default for Frequency {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+
+impl TryFrom<u8> for Frequency {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> std::result::Result<Self, Self::Error> {
+        match value {
+            1..=5 => Ok(Self(value)),
+            _ => Err("DJ frequency must be from 1 to 5"),
+        }
+    }
+}
+
+impl Frequency {
+    fn song_range(self) -> RangeInclusive<u8> {
+        [30..=40, 20..=30, 10..=20, 6..=10, 3..=5][usize::from(self.0 - 1)].clone()
+    }
+
+    fn interval(self) -> u8 {
+        fastrand::u8(self.song_range())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Settings {
+    pub enabled: bool,
+    pub frequency: Frequency,
+}
+
 #[derive(Default)]
 pub struct Cadence {
-    remaining: Option<u8>,
+    target: Option<u8>,
+    completed: u8,
     generation: u64,
+    frequency: Frequency,
 }
 
 impl Cadence {
     pub fn enabled(&self) -> bool {
-        self.remaining.is_some()
+        self.target.is_some()
     }
 
-    pub fn set(&mut self, enabled: bool) {
-        if enabled != self.enabled() {
+    pub fn set(&mut self, enabled: Option<bool>, frequency: Option<Frequency>) -> Settings {
+        let enabled = enabled.unwrap_or_else(|| self.enabled());
+        let frequency = frequency.unwrap_or(self.frequency);
+        let toggled = enabled != self.enabled();
+        if toggled {
             self.generation += 1;
-            self.remaining = enabled.then(interval);
+            self.completed = 0;
         }
+        if toggled || frequency != self.frequency {
+            self.frequency = frequency;
+            self.target = enabled.then(|| frequency.interval());
+        }
+        Settings { enabled, frequency }
     }
 
     pub fn track(&self) -> Option<(u64, bool)> {
-        self.remaining.map(|left| (self.generation, left == 1))
+        self.target
+            .map(|target| (self.generation, self.completed + 1 >= target))
     }
 
-    pub fn complete(&mut self, generation: u64) -> bool {
+    pub fn complete(&mut self, generation: u64, scheduled: bool) -> bool {
         if generation != self.generation {
             return false;
         }
-        let Some(remaining) = &mut self.remaining else {
+        let Some(target) = self.target else {
             return false;
         };
-        *remaining -= 1;
-        if *remaining == 0 {
-            *remaining = interval();
+        self.completed += 1;
+        // If the new cadence became due mid-song, prepare the break during
+        // the next song so the transition has the usual preparation time.
+        if self.completed >= target && scheduled {
+            self.completed = 0;
+            self.target = Some(self.frequency.interval());
             return true;
         }
         false
     }
-}
-
-fn interval() -> u8 {
-    fastrand::u8(10..=20)
 }
 
 #[derive(Serialize)]
@@ -157,13 +205,13 @@ mod tests {
     fn cadence_counts_full_songs_and_discards_progress_after_a_toggle() {
         let mut cadence = Cadence::default();
         assert!(cadence.track().is_none());
+        cadence.set(Some(true), None);
         for _ in 0..100 {
-            cadence.set(true);
             let mut songs = 0;
             loop {
                 songs += 1;
                 let (generation, due) = cadence.track().unwrap();
-                assert_eq!(cadence.complete(generation), due);
+                assert_eq!(cadence.complete(generation, due), due);
                 if due {
                     break;
                 }
@@ -171,12 +219,75 @@ mod tests {
             assert!((10..=20).contains(&songs));
         }
         let (before_toggle, _) = cadence.track().unwrap();
-        cadence.set(false);
-        assert!(!cadence.complete(before_toggle));
+        cadence.set(Some(false), None);
+        assert!(!cadence.complete(before_toggle, false));
         assert!(cadence.track().is_none());
-        cadence.set(true);
-        assert!(!cadence.complete(before_toggle));
-        assert!((10..=20).contains(&cadence.remaining.unwrap()));
+        cadence.set(Some(true), None);
+        assert!(!cadence.complete(before_toggle, false));
+        assert!((10..=20).contains(&cadence.target.unwrap()));
+    }
+
+    #[test]
+    fn frequency_maps_all_five_stops_to_random_song_ranges() {
+        for (value, range) in [
+            (1, 30..=40),
+            (2, 20..=30),
+            (3, 10..=20),
+            (4, 6..=10),
+            (5, 3..=5),
+        ] {
+            let frequency = Frequency::try_from(value).unwrap();
+            assert_eq!(frequency.song_range(), range);
+            let mut cadence = Cadence::default();
+            cadence.set(Some(true), Some(frequency));
+            for _ in 0..25 {
+                let mut songs = 0;
+                loop {
+                    songs += 1;
+                    let (generation, due) = cadence.track().unwrap();
+                    if cadence.complete(generation, due) {
+                        break;
+                    }
+                }
+                assert!(range.contains(&songs));
+            }
+        }
+    }
+
+    #[test]
+    fn frequency_changes_keep_completed_songs_and_reschedule_pending_breaks() {
+        let mut cadence = Cadence::default();
+        let frequent = Frequency::try_from(5).unwrap();
+        let infrequent = Frequency::try_from(1).unwrap();
+        cadence.set(Some(true), Some(infrequent));
+        for _ in 0..6 {
+            let (generation, false) = cadence.track().unwrap() else {
+                panic!("break due early")
+            };
+            assert!(!cadence.complete(generation, false));
+        }
+
+        let (current, false) = cadence.track().unwrap() else {
+            panic!("break due early")
+        };
+        cadence.set(None, Some(frequent));
+        assert!(!cadence.complete(current, false));
+        assert_eq!(cadence.completed, 7);
+        assert_eq!(cadence.track(), Some((current, true)));
+
+        cadence.set(None, Some(infrequent));
+        assert!(!cadence.complete(current, true));
+        assert_eq!(cadence.completed, 8);
+        assert_eq!(cadence.track(), Some((current, false)));
+        let target = cadence.target;
+        cadence.set(Some(true), Some(infrequent));
+        assert_eq!(cadence.target, target);
+
+        cadence.set(None, Some(frequent));
+        let (generation, due) = cadence.track().unwrap();
+        assert!(cadence.complete(generation, due));
+        assert_eq!(cadence.completed, 0);
+        assert!((3..=5).contains(&cadence.target.unwrap()));
     }
 
     #[test]

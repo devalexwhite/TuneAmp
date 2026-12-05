@@ -420,7 +420,7 @@ async fn levels_sse_requires_auth_for_public_peers_and_streams_for_trusted_and_a
         false,
         crate::radio::LyricLanguage::English,
         None,
-        false,
+        crate::dj::Settings::default(),
     );
     let station_id = radio.station().unwrap().id;
     let path = format!("/api/levels/{station_id}");

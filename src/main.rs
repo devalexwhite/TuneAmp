@@ -216,6 +216,8 @@ struct TuneRequest {
     lyric_language: RawLyricLanguage,
     #[serde(default)]
     radio_dj: bool,
+    #[serde(default)]
+    dj_frequency: dj::Frequency,
 }
 
 async fn tune(
@@ -273,14 +275,28 @@ async fn tune(
             request.vocals,
             lyric_language,
             lyric_theme,
-            request.radio_dj,
+            dj::Settings {
+                enabled: request.radio_dj,
+                frequency: request.dj_frequency,
+            },
         )),
     ))
 }
 
 #[derive(Deserialize)]
 struct DjSetting {
-    enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    frequency: Option<dj::Frequency>,
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 async fn set_dj(
@@ -288,8 +304,11 @@ async fn set_dj(
     Path(id): Path<u64>,
     Json(setting): Json<DjSetting>,
 ) -> Result<Json<Status>, StatusCode> {
+    if setting.enabled.is_none() && setting.frequency.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     radio
-        .set_dj(id, setting.enabled)
+        .set_dj(id, setting.enabled, setting.frequency)
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
 }
@@ -446,7 +465,12 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
+    use axum::{
+        body::to_bytes,
+        http::{Method, Request},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn retune_ends_previous_stream_and_replaces_station() {
@@ -456,7 +480,7 @@ mod tests {
             false,
             LyricLanguage::English,
             None,
-            false,
+            dj::Settings::default(),
         );
         let id = radio.station().unwrap().id;
         let old_stream = stream(
@@ -472,7 +496,7 @@ mod tests {
             true,
             LyricLanguage::Japanese,
             Some("neon rain".to_owned()),
-            false,
+            dj::Settings::default(),
         );
         let old_bytes = to_bytes(old_stream.into_body(), 1024).await.unwrap();
 
@@ -507,6 +531,7 @@ mod tests {
                     lyric_theme: None,
                     lyric_language: RawLyricLanguage::Omitted,
                     radio_dj: false,
+                    dj_frequency: dj::Frequency::default(),
                 }),
             )
             .await;
@@ -529,6 +554,7 @@ mod tests {
         let status = serde_json::to_value(status).unwrap();
         assert_eq!(status["station"]["vocals"], false);
         assert_eq!(status["station"]["radio_dj"], false);
+        assert_eq!(status["station"]["dj_frequency"], 3);
         assert_eq!(status["station"]["lyric_language"], "english");
 
         for theme in ["a".repeat(161), "neon\nrain".to_owned()] {
@@ -540,6 +566,7 @@ mod tests {
                     lyric_theme: Some(theme),
                     lyric_language: RawLyricLanguage::Omitted,
                     radio_dj: false,
+                    dj_frequency: dj::Frequency::default(),
                 }),
             )
             .await;
@@ -547,38 +574,126 @@ mod tests {
         }
     }
 
+    async fn station_request(app: &Router, method: Method, path: &str, body: Value) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .extension(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 1234))))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn station_json(response: Response, code: StatusCode) -> Value {
+        assert_eq!(response.status(), code);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["station"].clone()
+    }
+
     #[tokio::test]
-    async fn dj_setting_updates_the_shared_station_without_retuning() {
+    async fn dj_frequency_updates_the_shared_station_and_survives_legacy_toggles() {
         let radio = Arc::new(Radio::new(CancellationToken::new()));
-        let req = serde_json::from_str(r#"{"genre":"Synthwave","radio_dj":true}"#).unwrap();
-        let (_, Json(initial)) = tune(State(radio.clone()), Json(req)).await.unwrap();
-        let station = radio.station().unwrap();
-        assert_eq!(
-            serde_json::to_value(initial).unwrap()["station"]["radio_dj"],
-            true
-        );
-        let Json(updated) = set_dj(
-            State(radio.clone()),
-            Path(station.id),
-            Json(DjSetting { enabled: false }),
+        let app = router(radio.clone(), auth::Auth::new(None));
+        let initial = station_request(
+            &app,
+            Method::POST,
+            "/api/station",
+            json!({"genre": "Synthwave", "radio_dj": true}),
         )
-        .await
-        .unwrap();
+        .await;
+        let initial = station_json(initial, StatusCode::ACCEPTED).await;
+        assert_eq!(initial["radio_dj"], true);
+        assert_eq!(initial["dj_frequency"], 3);
+
+        let station = radio.station().unwrap();
+        let path = format!("/api/station/{}/dj", station.id);
+        for (payload, enabled, frequency) in [
+            (json!({"frequency": 5}), true, 5),
+            (json!({"enabled": false}), false, 5),
+            (json!({"enabled": true}), true, 5),
+            (json!({"enabled": true, "frequency": 1}), true, 1),
+        ] {
+            let updated = station_request(&app, Method::PUT, &path, payload).await;
+            let updated = station_json(updated, StatusCode::OK).await;
+            assert_eq!(updated["id"], station.id);
+            assert_eq!(updated["radio_dj"], enabled);
+            assert_eq!(updated["dj_frequency"], frequency);
+            let shared = station_request(&app, Method::GET, "/api/status", Value::Null).await;
+            assert_eq!(station_json(shared, StatusCode::OK).await, updated);
+        }
         assert!(Arc::ptr_eq(&station, &radio.station().unwrap()));
         assert!(!station.cancelled.is_cancelled());
-        assert_eq!(
-            serde_json::to_value(updated).unwrap()["station"]["radio_dj"],
-            false
-        );
-        assert!(matches!(
-            set_dj(
-                State(radio),
-                Path(station.id + 1),
-                Json(DjSetting { enabled: true })
+
+        drop(radio.listen(station.id).unwrap());
+        let resumed = station_request(&app, Method::GET, "/api/status", Value::Null).await;
+        let resumed = station_json(resumed, StatusCode::OK).await;
+        assert_eq!(resumed["id"], station.id);
+        assert_eq!(resumed["radio_dj"], true);
+        assert_eq!(resumed["dj_frequency"], 1);
+
+        let missing_path = format!("/api/station/{}/dj", station.id + 1);
+        let missing =
+            station_request(&app, Method::PUT, &missing_path, json!({"frequency": 3})).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn dj_frequency_rejects_invalid_values_without_mutating_the_station() {
+        let radio = Arc::new(Radio::new(CancellationToken::new()));
+        let app = router(radio.clone(), auth::Auth::new(None));
+        let initial = station_request(
+            &app,
+            Method::POST,
+            "/api/station",
+            json!({"genre": "Synthwave", "dj_frequency": 5}),
+        )
+        .await;
+        let initial = station_json(initial, StatusCode::ACCEPTED).await;
+        assert_eq!(initial["radio_dj"], false);
+        assert_eq!(initial["dj_frequency"], 5);
+        let path = format!("/api/station/{}/dj", initial["id"]);
+
+        for invalid in [
+            json!(0),
+            json!(6),
+            json!(-1),
+            json!(2.5),
+            json!("3"),
+            json!(true),
+            Value::Null,
+        ] {
+            let tune = station_request(
+                &app,
+                Method::POST,
+                "/api/station",
+                json!({"genre": "Retune", "dj_frequency": invalid}),
             )
-            .await,
-            Err(StatusCode::NOT_FOUND)
-        ));
+            .await;
+            assert_eq!(tune.status(), StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+            let update = station_request(
+                &app,
+                Method::PUT,
+                &path,
+                json!({"enabled": true, "frequency": invalid}),
+            )
+            .await;
+            assert_eq!(
+                update.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{invalid}"
+            );
+        }
+        let empty = station_request(&app, Method::PUT, &path, json!({})).await;
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::to_value(radio.status()).unwrap()["station"],
+            initial
+        );
     }
 
     #[tokio::test]
@@ -641,7 +756,7 @@ mod tests {
             false,
             LyricLanguage::English,
             None,
-            false,
+            dj::Settings::default(),
         );
         let station = radio.station().unwrap();
         let id = station.id;
@@ -667,7 +782,7 @@ mod tests {
             false,
             LyricLanguage::English,
             None,
-            false,
+            dj::Settings::default(),
         );
         let err = match levels(State(radio), Path(id), Query(ClientQuery::default())).await {
             Ok(_) => panic!("expected 404 for retuned station"),
@@ -684,7 +799,7 @@ mod tests {
             false,
             LyricLanguage::English,
             None,
-            false,
+            dj::Settings::default(),
         );
         let station = radio.station().unwrap();
         let id = station.id;
