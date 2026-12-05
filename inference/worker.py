@@ -660,7 +660,7 @@ class LyricGenerator:
         language: str = "english",
         song_index: int = 0,
         avoid_lines: list[str] | None = None,
-        time_limit: float | None = None,
+        deadline: float | None = None,
     ) -> str | None:
         lang = _normalize_language(language)
         messages = _build_lyric_messages(
@@ -671,15 +671,15 @@ class LyricGenerator:
             song_index=song_index,
             avoid_lines=avoid_lines,
         )
-        effective_limit = self._timeout if time_limit is None else time_limit
         raw, truncated = self._complete(
             torch,
             messages,
             LYRIC_MAX_NEW_TOKENS,
             0.9,
-            effective_limit,
+            self._timeout,
             top_p=0.92,
             repetition_penalty=1.12,
+            deadline=deadline,
         )
         cleaned = _clean_lyrics(raw, truncated=truncated, language=lang)
         if (
@@ -701,17 +701,24 @@ class LyricGenerator:
         opening="",
         top_p=0.9,
         repetition_penalty=1.0,
+        deadline: float | None = None,
     ):
         torch.init_num_threads()
         text = self._tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
         inputs = self._tokenizer(text + opening, return_tensors="pt")
+        if deadline is not None:
+            effective_time_limit = deadline - time.monotonic()
+            if effective_time_limit <= 0:
+                return "", False
+        else:
+            effective_time_limit = time_limit
         with torch.inference_mode():
             out = self._model.generate(
                 **inputs,
                 max_new_tokens=token_limit,
-                max_time=time_limit,
+                max_time=effective_time_limit,
                 do_sample=True,
                 temperature=temperature,
                 top_p=top_p,
@@ -749,7 +756,8 @@ class LyricGenerator:
                     time.monotonic() - start, 3
                 )
 
-        remaining_timeout = self._timeout - (time.monotonic() - start)
+        deadline = start + self._timeout
+        remaining_timeout = deadline - time.monotonic()
         if remaining_timeout <= 0.1:
             return self._next_fallback(prompt, theme, lang), round(
                 time.monotonic() - start, 3
@@ -760,11 +768,9 @@ class LyricGenerator:
             self._song_index += 1
             avoid_lines = list(self._recent_lines.get(lang, ()))
 
-        gen_time_limit = (
-            max(0.1, remaining_timeout - 0.5)
-            if remaining_timeout > 0.6
-            else max(0.05, remaining_timeout * 0.8)
-        )
+        # Reserve a safety margin so cooperative max_time exits before the outer wait expires.
+        safety_margin = min(1.0, remaining_timeout * 0.25)
+        inner_deadline = deadline - safety_margin
         try:
             future = self._submit(
                 torch,
@@ -774,9 +780,9 @@ class LyricGenerator:
                 lang,
                 song_index,
                 avoid_lines,
-                gen_time_limit,
+                inner_deadline,
             )
-            cleaned = future.result(timeout=remaining_timeout)
+            cleaned = future.result(timeout=max(0.05, deadline - time.monotonic()))
         except FutureTimeout:
             print(
                 f"Lyric generation exceeded {self._timeout:.1f}s, using fallback",

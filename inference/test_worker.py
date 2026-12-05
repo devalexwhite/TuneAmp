@@ -262,7 +262,7 @@ class WorkerTests(unittest.TestCase):
         gen._ready.set()
 
         def fake_generate_sync(
-            _torch, prompt, theme, lang, song_index=0, avoid_lines=None, time_limit=None
+            _torch, prompt, theme, lang, song_index=0, avoid_lines=None, deadline=None
         ):
             messages = worker._build_lyric_messages(
                 prompt, theme, lang, song_index=song_index, avoid_lines=avoid_lines
@@ -319,12 +319,60 @@ class WorkerTests(unittest.TestCase):
         import threading
         import time
 
-        gen = worker.LyricGenerator(timeout_seconds=1.5)
-        seen_time_limits = []
+        class FakeTensor:
+            def __init__(self, length):
+                self.shape = (1, length)
+
+        class FakeTokenizer:
+            all_special_tokens = []
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                return "\n".join(m["content"] for m in messages)
+
+            def __call__(self, text, return_tensors="pt"):
+                if not text.endswith("DJ: "):
+                    # Simulate tokenizer/setup overhead before model.generate.
+                    time.sleep(0.15)
+                return {"input_ids": FakeTensor(4)}
+
+            def decode(self, tokens, skip_special_tokens=True):
+                return "".join(tokens)
+
+        seen_max_times = []
+
+        class FakeModel:
+            def generate(self, **kwargs):
+                max_time = kwargs["max_time"]
+                seen_max_times.append(max_time)
+                if len(seen_max_times) == 1:
+                    # Simulate slow lyric generation that runs up to max_time and exits cleanly.
+                    time.sleep(max_time + 0.02)
+                    return [["p", "p", "p", "p", "partial"]]
+                return [["p", "p", "p", "p", "Welcome back to the late-night frequency."]]
+
+        class FakeContext:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeTorch:
+            @staticmethod
+            def init_num_threads():
+                pass
+
+            @staticmethod
+            def inference_mode():
+                return FakeContext()
+
+        gen = worker.LyricGenerator(timeout_seconds=1.2)
+        gen._tokenizer = FakeTokenizer()
+        gen._model = FakeModel()
 
         def delayed_load(_torch):
             def _finish():
-                time.sleep(0.25)
+                time.sleep(0.2)
                 gen._ready.set()
                 gen._load_done.set()
 
@@ -332,27 +380,17 @@ class WorkerTests(unittest.TestCase):
 
         gen._trigger_load = delayed_load
 
-        def fake_complete(_torch, _messages, _token_limit, _temperature, time_limit, opening="", **_kw):
-            seen_time_limits.append(time_limit)
-            if opening:
-                return (opening + "Welcome back to the late-night frequency.", False)
-            return (
-                "[verse]\nNeon rain on silver glass\nQuiet pulse of midnight\n\n"
-                "[chorus]\nHold the skyline tonight\nLet the rhythm carry on",
-                False,
-            )
-
-        gen._complete = fake_complete
-
-        lyrics, _ = gen.generate(None, "synthwave", None, "english")
-        self.assertIn("[verse]", lyrics)
-        self.assertEqual(len(seen_time_limits), 1)
-        self.assertLess(seen_time_limits[0], 1.3)
-        self.assertGreater(seen_time_limits[0], 0.05)
+        lyrics, _ = gen.generate(FakeTorch(), "synthwave", None, "english")
+        # Slow/incomplete generation falls back cleanly without wedging the executor.
+        self.assertTrue(worker._has_verse_and_chorus(lyrics))
+        self.assertEqual(len(seen_max_times), 1)
+        # Budget recomputed after ~0.2s load wait + ~0.15s tokenizer setup + safety margin.
+        self.assertLess(seen_max_times[0], 0.7)
+        self.assertGreater(seen_max_times[0], 0.05)
 
         # Shared executor must be free for Radio DJ immediately after generate() returns.
-        dj_script = gen.complete_dj(None, [{"role": "user", "content": "hi"}], "DJ: ")
-        self.assertTrue(dj_script.startswith("DJ: "))
+        dj_script = gen.complete_dj(FakeTorch(), [{"role": "user", "content": "hi"}], "DJ: ")
+        self.assertEqual(dj_script, "DJ: Welcome back to the late-night frequency.")
 
 
 if __name__ == "__main__":
