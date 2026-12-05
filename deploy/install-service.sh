@@ -12,22 +12,41 @@ cd "$project"
 uv sync --locked
 cargo build --locked --release
 
+download_verified_file() {
+    local url=$1
+    local dest=$2
+    local expected_sha256=$3
+    local dest_dir
+    dest_dir=$(dirname -- "$dest")
+
+    if [[ -s $dest ]] && printf '%s  %s\n' "$expected_sha256" "$dest" | sha256sum -c --status -; then
+        return 0
+    fi
+
+    mkdir -p -- "$dest_dir"
+    (
+        local tmp
+        tmp=$(mktemp -- "$dest_dir/.$(basename -- "$dest").XXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        if curl -fsSL -o "$tmp" "$url" \
+            && [[ -s $tmp ]] \
+            && printf '%s  %s\n' "$expected_sha256" "$tmp" | sha256sum -c --status -; then
+            mv -f -- "$tmp" "$dest"
+        else
+            printf 'Warning: failed to download or verify %s\n' "$dest" >&2
+        fi
+    )
+}
+
 kokoro_dir="${XDG_DATA_HOME:-$HOME/.local/share}/tuneamp/voices/kokoro"
-if [[ ! -f "$kokoro_dir/kokoro-v1.0.onnx" || ! -f "$kokoro_dir/voices-v1.0.bin" ]]; then
-    mkdir -p "$kokoro_dir"
-    if [[ ! -f "$kokoro_dir/kokoro-v1.0.onnx" ]]; then
-        curl -fsSL -o "$kokoro_dir/kokoro-v1.0.onnx.tmp" \
-            https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx \
-            && mv "$kokoro_dir/kokoro-v1.0.onnx.tmp" "$kokoro_dir/kokoro-v1.0.onnx" \
-            || rm -f "$kokoro_dir/kokoro-v1.0.onnx.tmp"
-    fi
-    if [[ ! -f "$kokoro_dir/voices-v1.0.bin" ]]; then
-        curl -fsSL -o "$kokoro_dir/voices-v1.0.bin.tmp" \
-            https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin \
-            && mv "$kokoro_dir/voices-v1.0.bin.tmp" "$kokoro_dir/voices-v1.0.bin" \
-            || rm -f "$kokoro_dir/voices-v1.0.bin.tmp"
-    fi
-fi
+download_verified_file \
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx" \
+    "$kokoro_dir/kokoro-v1.0.onnx" \
+    "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5"
+download_verified_file \
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" \
+    "$kokoro_dir/voices-v1.0.bin" \
+    "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
 
 auth_dir="$HOME/.config/tuneamp"
 auth_env="$auth_dir/auth.env"

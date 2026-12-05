@@ -1,9 +1,11 @@
 """Write and render short TuneAmp radio breaks with local CPU inference."""
 
 import json
+import math
 import os
 import random
 import re
+import struct
 import subprocess
 import sys
 from datetime import datetime
@@ -30,7 +32,10 @@ model_path, voices_path, voice, speed = sys.argv[1:5]
 script = sys.stdin.read()
 kokoro = Kokoro(model_path, voices_path)
 samples, sample_rate = kokoro.create(script, voice=voice, speed=float(speed), lang="en-us")
-pcm = np.asarray(samples, dtype="<f4").tobytes()
+arr = np.asarray(samples, dtype="<f4")
+if arr.size == 0 or not np.all(np.isfinite(arr)):
+    raise ValueError("Kokoro produced empty or non-finite audio")
+pcm = arr.tobytes()
 data_size = len(pcm)
 header = struct.pack(
     "<4sI4s4sIHHIIHH4sI",
@@ -239,7 +244,38 @@ def kokoro_speed():
         return DEFAULT_KOKORO_SPEED
 
 
+def _validate_wav_audio(wav_bytes):
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise ValueError("TTS produced invalid WAV header")
+    audio_format = None
+    bits_per_sample = None
+    data = None
+    offset = 12
+    while offset + 8 <= len(wav_bytes):
+        chunk_id = wav_bytes[offset : offset + 4]
+        chunk_size = struct.unpack_from("<I", wav_bytes, offset + 4)[0]
+        chunk_start = offset + 8
+        chunk_end = chunk_start + chunk_size
+        if chunk_id == b"fmt " and chunk_size >= 16 and chunk_end <= len(wav_bytes):
+            audio_format = struct.unpack_from("<H", wav_bytes, chunk_start)[0]
+            bits_per_sample = struct.unpack_from("<H", wav_bytes, chunk_start + 14)[0]
+        elif chunk_id == b"data":
+            data = wav_bytes[chunk_start : min(chunk_end, len(wav_bytes))]
+            break
+        offset = chunk_end + (chunk_size & 1)
+    if not data:
+        raise ValueError("TTS produced empty audio")
+    if audio_format == 3 and bits_per_sample == 32:
+        count = len(data) // 4
+        if count == 0:
+            raise ValueError("TTS produced empty float32 audio")
+        for (sample,) in struct.iter_unpack("<f", data[: count * 4]):
+            if not math.isfinite(sample):
+                raise ValueError("TTS produced non-finite audio")
+
+
 def _master_wav(wav_bytes, *, radio_filter):
+    _validate_wav_audio(wav_bytes)
     ffmpeg = subprocess.run(
         [
             "ffmpeg",
@@ -369,6 +405,11 @@ def _has_voice_backend():
     return kokoro_ready or piper_ready
 
 
+def _within_duration(pcm):
+    bytes_per_second = DJ_RATE * 8
+    return DJ_MIN_SECONDS * bytes_per_second <= len(pcm) <= DJ_MAX_SECONDS * bytes_per_second
+
+
 def render(context, complete, sanitize):
     voice = voice_path()
     if not _has_voice_backend():
@@ -376,21 +417,26 @@ def render(context, complete, sanitize):
             f"install Kokoro at {kokoro_model_path().parent} "
             f"or a Piper voice at {voice}"
         )
-    (script, lore), _ = write_script(context, complete, sanitize)
+    (orig_script, orig_lore), _ = write_script(context, complete, sanitize)
+    script, lore = orig_script, orig_lore
     pcm = synthesize(script, voice)
-    bytes_per_second = DJ_RATE * 8
-    if (
-        not DJ_MIN_SECONDS * bytes_per_second
-        <= len(pcm)
-        <= DJ_MAX_SECONDS * bytes_per_second
-        and script != FALLBACKS[0][0]
-    ):
+    if not _within_duration(pcm) and script != FALLBACKS[0][0]:
         script, lore = FALLBACKS[0]
         pcm = synthesize(script, voice)
-    if (
-        not DJ_MIN_SECONDS * bytes_per_second
-        <= len(pcm)
-        <= DJ_MAX_SECONDS * bytes_per_second
-    ):
+    if not _within_duration(pcm):
+        backend = (os.environ.get("TUNEAMP_DJ_BACKEND") or "auto").strip().lower()
+        kokoro_ready = kokoro_model_path().is_file() and kokoro_voices_path().is_file()
+        if backend == "auto" and kokoro_ready and voice.is_file():
+            print(
+                "Radio DJ Kokoro output was outside the duration limit, falling back to Piper",
+                file=sys.stderr,
+                flush=True,
+            )
+            script, lore = orig_script, orig_lore
+            pcm = synthesize_piper(script, voice)
+            if not _within_duration(pcm) and script != FALLBACKS[0][0]:
+                script, lore = FALLBACKS[0]
+                pcm = synthesize_piper(script, voice)
+    if not _within_duration(pcm):
         raise ValueError("Radio DJ TTS output was outside the duration limit")
     return script, lore, pcm

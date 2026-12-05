@@ -193,3 +193,75 @@ class RadioDjTests(unittest.TestCase):
         decoded = struct.unpack(f"<{len(out) // 4}f", out)
         self.assertTrue(all(math.isfinite(s) for s in decoded))
         self.assertGreater(max(abs(s) for s in decoded), 0.1)
+
+    def test_master_wav_rejects_non_finite_and_empty_audio_before_ffmpeg(self):
+        import struct
+
+        def make_f32_wav(samples):
+            pcm = struct.pack(f"<{len(samples)}f", *samples)
+            header = struct.pack(
+                "<4sI4s4sIHHIIHH4sI",
+                b"RIFF",
+                36 + len(pcm),
+                b"WAVE",
+                b"fmt ",
+                16,
+                3,
+                1,
+                24_000,
+                24_000 * 4,
+                4,
+                32,
+                b"data",
+                len(pcm),
+            )
+            return header + pcm
+
+        for bad_wav in (
+            make_f32_wav([]),
+            make_f32_wav([0.1, float("nan"), 0.2]),
+            make_f32_wav([0.1, float("inf"), 0.2]),
+            make_f32_wav([0.1, float("-inf"), 0.2]),
+        ):
+            with (
+                patch.object(subprocess, "run") as run_mock,
+                self.assertRaises(ValueError),
+            ):
+                radio_dj._master_wav(bad_wav, radio_filter="anull")
+            run_mock.assert_not_called()
+
+    def test_kokoro_duration_failure_falls_back_to_piper_in_auto_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kokoro_model = Path(tmp, "kokoro-v1.0.onnx")
+            kokoro_voices = Path(tmp, "voices-v1.0.bin")
+            piper_voice = Path(tmp, "en_US-ryan-medium.onnx")
+            kokoro_model.touch()
+            kokoro_voices.touch()
+            piper_voice.touch()
+
+            too_short = bytes(8 * radio_dj.DJ_RATE * 8)  # 8 s < 10 s minimum
+            playable = bytes(radio_dj.DJ_MIN_SECONDS * radio_dj.DJ_RATE * 8)
+            script, expected_lore = radio_dj.FALLBACKS[2]
+            env = {
+                "TUNEAMP_DJ_BACKEND": "auto",
+                "TUNEAMP_DJ_KOKORO_MODEL": str(kokoro_model),
+                "TUNEAMP_DJ_KOKORO_VOICES": str(kokoro_voices),
+                "TUNEAMP_DJ_VOICE": str(piper_voice),
+            }
+            with (
+                patch.dict("os.environ", env, clear=False),
+                patch.object(
+                    radio_dj, "synthesize_kokoro", return_value=too_short
+                ) as kokoro_mock,
+                patch.object(
+                    radio_dj, "synthesize_piper", return_value=playable
+                ) as piper_mock,
+            ):
+                transcript, lore, pcm = radio_dj.render(
+                    self.context, lambda *_: script, worker._sanitize_user_text
+                )
+            self.assertEqual(transcript, script)
+            self.assertEqual(lore, script.rsplit(". ", 1)[0] + ".")
+            self.assertEqual(pcm, playable)
+            self.assertEqual(kokoro_mock.call_count, 2)
+            piper_mock.assert_called_once_with(script, piper_voice)

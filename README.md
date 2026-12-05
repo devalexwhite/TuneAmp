@@ -41,10 +41,12 @@ Download the Kokoro v1.0 ONNX model and voice pack once after setting up the inf
 ```sh
 kokoro_dir="${XDG_DATA_HOME:-$HOME/.local/share}/tuneamp/voices/kokoro"
 mkdir -p "$kokoro_dir"
-curl -fsSL -o "$kokoro_dir/kokoro-v1.0.onnx" \
-  https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx
-curl -fsSL -o "$kokoro_dir/voices-v1.0.bin" \
-  https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+for file in kokoro-v1.0.onnx voices-v1.0.bin; do
+  tmp=$(mktemp "$kokoro_dir/.${file}.XXXXXX")
+  curl -fsSL -o "$tmp" \
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$file" \
+    && mv -f "$tmp" "$kokoro_dir/$file" || rm -f "$tmp"
+done
 ```
 
 Optional environment variables:
