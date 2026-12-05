@@ -118,3 +118,78 @@ class RadioDjTests(unittest.TestCase):
         ):
             radio_dj.render(self.context, lambda *_: "", worker._sanitize_user_text)
         self.assertEqual(self.path.read_text(), "")
+
+    def test_kokoro_backend_selected_when_models_present_and_falls_back_to_piper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kokoro_model = Path(tmp, "kokoro-v1.0.onnx")
+            kokoro_voices = Path(tmp, "voices-v1.0.bin")
+            piper_voice = Path(tmp, "en_US-ryan-medium.onnx")
+            kokoro_model.touch()
+            kokoro_voices.touch()
+            piper_voice.touch()
+
+            env = {
+                "TUNEAMP_DJ_BACKEND": "auto",
+                "TUNEAMP_DJ_KOKORO_MODEL": str(kokoro_model),
+                "TUNEAMP_DJ_KOKORO_VOICES": str(kokoro_voices),
+                "TUNEAMP_DJ_VOICE": str(piper_voice),
+            }
+            with (
+                patch.dict("os.environ", env, clear=False),
+                patch.object(
+                    radio_dj, "synthesize_kokoro", return_value=b"kokoro-pcm"
+                ) as kokoro_mock,
+                patch.object(
+                    radio_dj, "synthesize_piper", return_value=b"piper-pcm"
+                ) as piper_mock,
+            ):
+                self.assertEqual(radio_dj.synthesize("Hello night."), b"kokoro-pcm")
+                kokoro_mock.assert_called_once()
+                piper_mock.assert_not_called()
+
+            with (
+                patch.dict("os.environ", env, clear=False),
+                patch.object(
+                    radio_dj, "synthesize_kokoro", side_effect=RuntimeError("boom")
+                ),
+                patch.object(
+                    radio_dj, "synthesize_piper", return_value=b"piper-pcm"
+                ) as piper_mock,
+            ):
+                self.assertEqual(radio_dj.synthesize("Hello night."), b"piper-pcm")
+                piper_mock.assert_called_once()
+
+    def test_master_wav_resamples_24khz_mono_float32_to_48khz_stereo_f32le(self):
+        import math
+        import struct
+
+        sr = 24_000
+        frames = sr // 2  # 0.5 s
+        samples = [0.25 * math.sin(math.tau * 440.0 * i / sr) for i in range(frames)]
+        pcm = struct.pack(f"<{frames}f", *samples)
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + len(pcm),
+            b"WAVE",
+            b"fmt ",
+            16,
+            3,
+            1,
+            sr,
+            sr * 4,
+            4,
+            32,
+            b"data",
+            len(pcm),
+        )
+        out = radio_dj._master_wav(
+            header + pcm,
+            radio_filter="highpass=f=75,lowpass=f=11000,adelay=180:all=1,apad=pad_dur=0.22",
+        )
+        # 0.5 s + 0.18 s lead-in + 0.22 s pad = ~0.90 s at 48 kHz stereo f32le (384,000 B/s)
+        self.assertGreater(len(out), int(0.85 * radio_dj.DJ_RATE * 8))
+        self.assertLess(len(out), int(0.95 * radio_dj.DJ_RATE * 8))
+        decoded = struct.unpack(f"<{len(out) // 4}f", out)
+        self.assertTrue(all(math.isfinite(s) for s in decoded))
+        self.assertGreater(max(abs(s) for s in decoded), 0.1)

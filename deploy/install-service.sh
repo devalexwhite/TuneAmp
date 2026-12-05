@@ -12,6 +12,23 @@ cd "$project"
 uv sync --locked
 cargo build --locked --release
 
+kokoro_dir="${XDG_DATA_HOME:-$HOME/.local/share}/tuneamp/voices/kokoro"
+if [[ ! -f "$kokoro_dir/kokoro-v1.0.onnx" || ! -f "$kokoro_dir/voices-v1.0.bin" ]]; then
+    mkdir -p "$kokoro_dir"
+    if [[ ! -f "$kokoro_dir/kokoro-v1.0.onnx" ]]; then
+        curl -fsSL -o "$kokoro_dir/kokoro-v1.0.onnx.tmp" \
+            https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx \
+            && mv "$kokoro_dir/kokoro-v1.0.onnx.tmp" "$kokoro_dir/kokoro-v1.0.onnx" \
+            || rm -f "$kokoro_dir/kokoro-v1.0.onnx.tmp"
+    fi
+    if [[ ! -f "$kokoro_dir/voices-v1.0.bin" ]]; then
+        curl -fsSL -o "$kokoro_dir/voices-v1.0.bin.tmp" \
+            https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin \
+            && mv "$kokoro_dir/voices-v1.0.bin.tmp" "$kokoro_dir/voices-v1.0.bin" \
+            || rm -f "$kokoro_dir/voices-v1.0.bin.tmp"
+    fi
+fi
+
 auth_dir="$HOME/.config/tuneamp"
 auth_env="$auth_dir/auth.env"
 if [[ ! -e $auth_env && ! -L $auth_env ]]; then

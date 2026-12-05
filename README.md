@@ -34,7 +34,27 @@ Retuning closes the previous stream and discards its buffer. When the last liste
 
 ## Radio DJ
 
-Download a local English [Piper voice](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/CLI.md#install) once after setting up the inference environment.
+TuneAmp prefers [Kokoro-82M](https://github.com/thewh1teagle/kokoro-onnx) (`kokoro-onnx`, CPU ONNX) with the warm late-night `am_michael` voice, and falls back automatically to local [Piper](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/CLI.md#install) (`en_US-ryan-medium`) if Kokoro weights are not installed.
+
+Download the Kokoro v1.0 ONNX model and voice pack once after setting up the inference environment:
+
+```sh
+kokoro_dir="${XDG_DATA_HOME:-$HOME/.local/share}/tuneamp/voices/kokoro"
+mkdir -p "$kokoro_dir"
+curl -fsSL -o "$kokoro_dir/kokoro-v1.0.onnx" \
+  https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx
+curl -fsSL -o "$kokoro_dir/voices-v1.0.bin" \
+  https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+```
+
+Optional environment variables:
+- `TUNEAMP_DJ_BACKEND`: `auto` (default, Kokoro with Piper fallback), `kokoro`, or `piper`.
+- `TUNEAMP_DJ_KOKORO_VOICE`: Kokoro voice ID (default `am_michael`; e.g., `am_fenrir`, `am_adam`, `bm_george`).
+- `TUNEAMP_DJ_KOKORO_SPEED`: speaking speed multiplier (default `0.92`).
+- `TUNEAMP_DJ_KOKORO_MODEL` / `TUNEAMP_DJ_KOKORO_VOICES`: override paths for `kokoro-v1.0.onnx` and `voices-v1.0.bin`.
+- `TUNEAMP_DJ_VOICE`: local Piper `.onnx` fallback voice (default `en_US-ryan-medium.onnx` in `${XDG_DATA_HOME:-$HOME/.local/share}/tuneamp/voices`).
+
+To also install the optional Piper fallback voice:
 
 ```sh
 voice_dir="${XDG_DATA_HOME:-$HOME/.local/share}/tuneamp/voices"
@@ -42,11 +62,9 @@ mkdir -p "$voice_dir"
 uv run --locked python -m piper.download_voices --download-dir "$voice_dir" en_US-ryan-medium
 ```
 
-TuneAmp defaults to [Ryan Medium](https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/ryan/medium). Set `TUNEAMP_DJ_VOICE` to another local English `.onnx` voice file with its matching `.onnx.json` beside it.
-
 Turn on **Radio DJ** in the tuner to hear a 10–25 second late-night break after a randomly chosen 10–20 finished songs. The toggle controls the shared station and can be changed while listening. Turning it off cancels pending breaks and lets speech already on air finish. Turning it back on starts a fresh count.
 
-The DJ shares the CPU Qwen model used for lyrics. Piper runs on the CPU and TuneAmp includes the mastered speech in the same 48 kHz stereo MP3 stream as music. A slow or unavailable script model uses prewritten banter. If the voice is unavailable or a break misses its slot, the station goes straight into the next song.
+The DJ shares the CPU Qwen model used for lyrics. Both Kokoro and Piper run on the CPU in bounded subprocesses so they never contend with ACE-Step's GPU VRAM, and TuneAmp blends the mastered speech into the same 48 kHz stereo MP3 stream with smooth fade-out and fade-in transitions. A slow or unavailable script model uses prewritten banter. If no voice backend is available or a break misses its slot, the station goes straight into the next song.
 
 After a break finishes, TuneAmp saves a short lore note to `${XDG_STATE_HOME:-$HOME/.local/state}/tuneamp/memory.md`. Set `TUNEAMP_DJ_MEMORY` to use a different path. New scripts read the most recent notes and TuneAmp keeps the Markdown file to 4 KiB. Each append locks the file and replaces it atomically.
 
