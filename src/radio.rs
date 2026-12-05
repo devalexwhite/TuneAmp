@@ -11,13 +11,14 @@ use anyhow::{Context, Result};
 use axum::body::Bytes;
 use serde::Serialize;
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::{Instant, sleep},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     audio::{self, AudioLevels},
+    dj,
     inference::{Benchmark, Model, Worker, WorkerConfig},
 };
 
@@ -68,6 +69,9 @@ struct StationStatus {
     lyric_theme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_lyrics: Option<String>,
+    radio_dj: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dj_transcript: Option<String>,
     phase: Phase,
     segments_generated: u64,
     transitions: u64,
@@ -94,6 +98,11 @@ pub struct Segment {
     pub lyrics: Option<String>,
 }
 
+pub struct DjSlot {
+    generation: u64,
+    result: Option<oneshot::Receiver<dj::Break>>,
+}
+
 const MAX_LEVELS_HISTORY: usize = 160; // ~8 seconds at 50 ms per frame.
 const MAX_LISTENER_ORIGINS: usize = 64;
 
@@ -109,6 +118,10 @@ pub struct Station {
     lyric_language: LyricLanguage,
     lyric_theme: Option<String>,
     segments: mpsc::Sender<Segment>,
+    dj_cadence: Mutex<dj::Cadence>,
+    dj_jobs: mpsc::Sender<dj::Job>,
+    dj_queue: tokio::sync::Mutex<mpsc::Receiver<dj::Job>>,
+    memory_path: std::path::PathBuf,
     status: Mutex<StationStatus>,
 }
 
@@ -122,6 +135,7 @@ impl Station {
         cancelled: CancellationToken,
     ) -> (Arc<Self>, mpsc::Receiver<Segment>) {
         let (segments, queue) = mpsc::channel(2);
+        let (dj_jobs, dj_queue) = mpsc::channel(1);
         let (audio, _) = broadcast::channel(256);
         let (levels, _) = watch::channel(AudioLevels::default());
         let prompt = station_prompt(&genre).to_owned();
@@ -132,6 +146,8 @@ impl Station {
             lyric_language,
             lyric_theme: lyric_theme.clone(),
             current_lyrics: None,
+            radio_dj: false,
+            dj_transcript: None,
             phase: Phase::Standby,
             segments_generated: 0,
             transitions: 0,
@@ -150,6 +166,10 @@ impl Station {
                 lyric_language,
                 lyric_theme,
                 segments,
+                dj_cadence: Mutex::default(),
+                dj_jobs,
+                dj_queue: tokio::sync::Mutex::new(dj_queue),
+                memory_path: dj::memory_path(),
                 status,
             }),
             queue,
@@ -217,6 +237,59 @@ impl Station {
         self.status.lock().unwrap().transitions += 1;
     }
 
+    fn set_dj(&self, enabled: bool) {
+        let mut cadence = self.dj_cadence.lock().unwrap();
+        cadence.set(enabled);
+        self.status.lock().unwrap().radio_dj = enabled;
+    }
+
+    pub fn begin_track(&self, current: &Segment, upcoming: Option<&Segment>) -> Option<DjSlot> {
+        let (generation, due) = self.dj_cadence.lock().unwrap().track()?;
+        let result = due.then(|| {
+            let (result, receiver) = oneshot::channel();
+            let context = dj::Context {
+                genre: self.status.lock().unwrap().genre.clone(),
+                style: self.prompt.clone(),
+                theme: self.lyric_theme.clone(),
+                previous_lyrics: current.lyrics.clone(),
+                upcoming_lyrics: upcoming.and_then(|track| track.lyrics.clone()),
+                memory_path: self.memory_path.clone(),
+            };
+            let _ = self.dj_jobs.try_send(dj::Job { context, result });
+            receiver
+        });
+        Some(DjSlot { generation, result })
+    }
+
+    pub fn finish_track(&self, slot: Option<DjSlot>) -> Option<dj::Break> {
+        let DjSlot { generation, result } = slot?;
+        let mut cadence = self.dj_cadence.lock().unwrap();
+        if !cadence.complete(generation) {
+            return None;
+        }
+        // The broadcast can always take the ordinary music transition immediately.
+        let mut result = result?;
+        let clip = result.try_recv().ok()?;
+        let mut status = self.status.lock().unwrap();
+        status.current_lyrics = None;
+        status.dj_transcript = Some(clip.script.clone());
+        Some(clip)
+    }
+
+    pub fn finish_dj(&self, lore: String) {
+        self.status.lock().unwrap().dj_transcript = None;
+        let path = self.memory_path.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = dj::remember(&path, &lore) {
+                tracing::warn!(%error, "could not save Radio DJ memory");
+            }
+        });
+    }
+
+    async fn next_dj_job(&self) -> Option<dj::Job> {
+        self.dj_queue.lock().await.recv().await
+    }
+
     fn note_segment(&self, benchmark: Benchmark) {
         let mut status = self.status.lock().unwrap();
         status.segments_generated += 1;
@@ -281,6 +354,7 @@ impl Drop for Listener {
                     self.station.vocals,
                     self.station.lyric_language,
                     self.station.lyric_theme.clone(),
+                    status.radio_dj,
                 ));
             }
             true
@@ -308,6 +382,7 @@ impl Radio {
         vocals: bool,
         lyric_language: LyricLanguage,
         lyric_theme: Option<String>,
+        radio_dj: bool,
     ) -> Status {
         let mut tuned = None;
         self.selected.send_modify(|selected| {
@@ -319,7 +394,8 @@ impl Radio {
                 selected.idle_since = Instant::now();
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let station = self.new_station(id, genre, vocals, lyric_language, lyric_theme);
+            let station =
+                self.new_station(id, genre, vocals, lyric_language, lyric_theme, radio_dj);
             selected.station = Some(station.clone());
             tuned = Some(station);
         });
@@ -333,6 +409,7 @@ impl Radio {
         vocals: bool,
         lyric_language: LyricLanguage,
         lyric_theme: Option<String>,
+        radio_dj: bool,
     ) -> Arc<Station> {
         let (station, queue) = Station::new(
             id,
@@ -342,8 +419,19 @@ impl Radio {
             lyric_theme,
             self.shutdown.child_token(),
         );
+        station.set_dj(radio_dj);
         tokio::spawn(audio::broadcast(station.clone(), queue));
         station
+    }
+
+    pub fn set_dj(&self, id: u64, enabled: bool) -> Option<Status> {
+        let selection = self.selected.borrow();
+        let station = selection
+            .station
+            .as_ref()
+            .filter(|station| station.id == id)?;
+        station.set_dj(enabled);
+        Some(self.status_for(Some(station)))
     }
 
     pub fn listen(self: &Arc<Self>, id: u64) -> Result<Listener, ListenError> {
@@ -474,6 +562,10 @@ impl Radio {
             let reservation = tokio::select! {
                 biased;
                 _ = selected.changed() => continue,
+                Some(job) = station.next_dj_job() => {
+                    worker.prepare_dj(job).await?;
+                    continue;
+                }
                 result = station.segments.reserve() => result,
             };
             let Ok(permit) = reservation else {
@@ -485,12 +577,14 @@ impl Radio {
             }
             // A retune can discard this result, but let the request finish to preserve
             // the worker's framing and keep the loaded model available for the new station.
+            let radio_dj = station.dj_cadence.lock().unwrap().enabled();
             let (mut pcm, benchmark, lyrics) = worker
                 .generate(
                     &station.prompt,
                     station.vocals,
                     station.lyric_theme.as_deref(),
                     station.lyric_language.as_str(),
+                    radio_dj,
                 )
                 .await?;
             if !station.cancelled.is_cancelled() {
@@ -537,15 +631,24 @@ mod tests {
     use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
     const TEST_WORKER: &str = r#"
-import json, os, struct, sys
+import json, math, os, struct, sys
 from pathlib import Path
 
 with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
     print(f"start {os.getpid()}", file=events)
     print(json.dumps(dict(type="ready", model="Fixture", gpu="Fixture", precision="f32")), flush=True)
     for line in sys.stdin:
+        request = json.loads(line)
+        if request.get("type") == "dj":
+            frames = [0.2 * math.sin(math.tau * 500 * i / 48000) for i in range(48000)]
+            pcm = b"".join(struct.pack("<ff", frame, frame) for frame in frames) * 10
+            print(json.dumps(dict(type="dj", id=request["id"], bytes=len(pcm),
+                                  script="Mara sent word from Canal Nine.", lore="Mara called.")), flush=True)
+            sys.stdout.buffer.write(pcm)
+            sys.stdout.buffer.flush()
+            continue
         print("generate", file=events)
-        seconds = json.loads(line)["seconds"]
+        seconds = request["seconds"]
         pcm = struct.pack("<ff", 0.25, 0.25) * (48000 * seconds)
         print(json.dumps(dict(type="segment", bytes=len(pcm), seconds=seconds,
                               generation_seconds=0, peak_allocated_mib=0, peak_reserved_mib=0)), flush=True)
@@ -604,7 +707,13 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
         sleep(Duration::from_millis(100)).await;
         assert!(events().is_empty(), "worker spawned on boot");
 
-        radio.tune("First".to_owned(), false, LyricLanguage::English, None);
+        radio.tune(
+            "First".to_owned(),
+            false,
+            LyricLanguage::English,
+            None,
+            false,
+        );
         let id = radio.station().unwrap().id;
         crate::stream_headers(axum::extract::State(radio.clone()), axum::extract::Path(id))
             .await
@@ -631,7 +740,13 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
         sleep(Duration::from_millis(100)).await;
         assert_eq!(events(), idle_events, "worker generated music during idle");
 
-        radio.tune("Retuned".to_owned(), false, LyricLanguage::English, None);
+        radio.tune(
+            "Retuned".to_owned(),
+            false,
+            LyricLanguage::English,
+            None,
+            false,
+        );
         let new_id = radio.station().unwrap().id;
         let mut reconnected = radio.listen(new_id).unwrap();
         timeout(Duration::from_secs(8), reconnected.audio.recv())
@@ -692,11 +807,150 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
         2.0 * sine.hypot(cosine) / window as f32
     }
 
+    fn advance_to_dj_track(station: &Station) {
+        let mut cadence = station.dj_cadence.lock().unwrap();
+        cadence.set(true);
+        while let Some((generation, false)) = cadence.track() {
+            assert!(!cadence.complete(generation));
+        }
+    }
+
+    #[tokio::test]
+    async fn toggling_off_rejects_a_prepared_break_and_restarts_the_cadence() {
+        let (station, _queue) = Station::new(
+            1,
+            "Synthwave".into(),
+            false,
+            LyricLanguage::English,
+            None,
+            CancellationToken::new(),
+        );
+        station.set_dj(true);
+        advance_to_dj_track(&station);
+        let track = Segment {
+            pcm: vec![],
+            lyrics: None,
+        };
+        let slot = station.begin_track(&track, None);
+        station
+            .next_dj_job()
+            .await
+            .unwrap()
+            .result
+            .send(dj::Break {
+                pcm: vec![],
+                script: "Skipped.".into(),
+                lore: "Skipped.".into(),
+            })
+            .ok()
+            .unwrap();
+        station.set_dj(false);
+        station.set_dj(true);
+        assert!(station.finish_track(slot).is_none());
+        assert!(station.status.lock().unwrap().dj_transcript.is_none());
+
+        advance_to_dj_track(&station);
+        let slot = station.begin_track(&track, None);
+        let unprepared = station.next_dj_job().await.unwrap();
+        assert!(station.finish_track(slot).is_none());
+        assert!(unprepared.result.is_closed());
+    }
+
+    #[tokio::test]
+    async fn dj_break_and_both_vocal_openings_share_one_mp3_stream() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("worker.py");
+        std::fs::write(&script, TEST_WORKER).unwrap();
+        let mut worker = Worker::start(&WorkerConfig {
+            python: "python3".into(),
+            script,
+        })
+        .unwrap();
+        worker.ready().await.unwrap();
+        let shutdown = CancellationToken::new();
+        let (mut station, queue) = Station::new(
+            1,
+            "Synthwave".into(),
+            true,
+            LyricLanguage::English,
+            None,
+            shutdown.child_token(),
+        );
+        let memory = directory.path().join("memory.md");
+        Arc::get_mut(&mut station).unwrap().memory_path = memory.clone();
+        station.set_dj(true);
+        advance_to_dj_track(&station);
+        let mut listener = station.audio.subscribe();
+        let broadcast = tokio::spawn(audio::broadcast(station.clone(), queue));
+        let mut first = vocal_clip(0, 1000.0, 250.0);
+        first.lyrics = Some("Neon on the floodwater".into());
+        let mut second = vocal_clip(0, 1500.0, 350.0);
+        second.lyrics = Some("Last tram through the rain".into());
+        station.segments.send(first).await.unwrap();
+        station.segments.send(second).await.unwrap();
+        let job = timeout(Duration::from_secs(2), station.next_dj_job())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            job.context.previous_lyrics.as_deref(),
+            Some("Neon on the floodwater")
+        );
+        assert_eq!(
+            job.context.upcoming_lyrics.as_deref(),
+            Some("Last tram through the rain")
+        );
+        worker.prepare_dj(job).await.unwrap();
+
+        let mut mp3 = Vec::new();
+        timeout(Duration::from_secs(17), async {
+            while mp3.len() < 207_000 {
+                mp3.extend_from_slice(&listener.recv().await.unwrap());
+                let status = station.status.lock().unwrap();
+                if status.dj_transcript.is_some() && status.radio_dj {
+                    assert!(status.current_lyrics.is_none());
+                    drop(status);
+                    station.set_dj(false);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.cancel();
+        broadcast.await.unwrap();
+        worker.stop().await;
+        assert_eq!(station.status.lock().unwrap().transitions, 1);
+        assert!(!station.status.lock().unwrap().radio_dj);
+        assert_eq!(
+            station.status.lock().unwrap().current_lyrics.as_deref(),
+            Some("Last tram through the rain")
+        );
+        wait_until(|| memory.is_file()).await;
+        assert!(
+            std::fs::read_to_string(memory)
+                .unwrap()
+                .contains("- Mara called.")
+        );
+
+        let decoded = decode_mp3(mp3).await;
+        assert!(tone_level(&decoded, 18, 1000.0) > 0.003);
+        assert!(tone_level(&decoded, 300, 500.0) > 0.17);
+        assert!(tone_level(&decoded, 300, 250.0) < 0.001);
+        assert!(tone_level(&decoded, 1280, 1500.0) > 0.003);
+        assert!(tone_level(&decoded, 1280, 500.0) < 0.001);
+    }
+
     #[tokio::test]
     async fn delayed_stream_body_keeps_both_vocal_openings_through_mp3() {
         let shutdown = CancellationToken::new();
         let radio = Arc::new(Radio::new(shutdown.clone()));
-        radio.tune("Vocals".to_owned(), true, LyricLanguage::English, None);
+        radio.tune(
+            "Vocals".to_owned(),
+            true,
+            LyricLanguage::English,
+            None,
+            false,
+        );
         let station = radio.station().unwrap();
         let mut listener = radio.listen(station.id).unwrap();
         let first = vocal_clip(0, 1_000.0, 250.0);
@@ -716,6 +970,13 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
         .expect("encoder did not produce both clips");
         shutdown.cancel();
 
+        let decoded = decode_mp3(mp3).await;
+        assert!(tone_level(&decoded, 18, 1_000.0) > 0.003);
+        assert!(tone_level(&decoded, 278, 1_500.0) > 0.003);
+        assert!(tone_level(&decoded, 278, 250.0) < 0.001);
+    }
+
+    async fn decode_mp3(mp3: Vec<u8>) -> Vec<u8> {
         let mut decoder = Command::new("ffmpeg")
             .args([
                 "-loglevel",
@@ -742,9 +1003,7 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
         )
         .unwrap();
         assert!(decoded.status.success());
-        assert!(tone_level(&decoded.stdout, 18, 1_000.0) > 0.003);
-        assert!(tone_level(&decoded.stdout, 278, 1_500.0) > 0.003);
-        assert!(tone_level(&decoded.stdout, 278, 250.0) < 0.001);
+        decoded.stdout
     }
 
     #[test]

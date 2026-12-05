@@ -1,6 +1,5 @@
 """Persistent CUDA music generator. JSON lines describe each raw PCM payload."""
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import json
 import os
 import re
@@ -8,6 +7,13 @@ import sys
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+
+if __package__:
+    from . import radio_dj
+else:
+    import radio_dj
 
 
 MODEL = "Runware/acestep-v15-turbo-diffusers"
@@ -319,7 +325,7 @@ def _fallback_lyrics(prompt: str, theme: str | None, language: str = "english") 
 
 
 class LyricGenerator:
-    """Non-blocking, background-loaded CPU-only lyric generator (0 MiB GPU VRAM)."""
+    """Share one background-loaded CPU text model between lyrics and Radio DJ."""
 
     def __init__(self, timeout_seconds: float = LYRIC_TIMEOUT_SECONDS):
         self._tokenizer = None
@@ -368,33 +374,8 @@ class LyricGenerator:
         self, torch, prompt: str, theme: str | None, language: str = "english"
     ) -> str:
         lang = _normalize_language(language)
-        lang_cfg = _LANGUAGE_CONFIG[lang]
-        prev_threads = torch.get_num_threads()
-        torch.set_num_threads(8)
-        try:
-            messages = _build_lyric_messages(
-                prompt, theme, lang, tokenizer=self._tokenizer
-            )
-            text = self._tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
-            )
-            inputs = self._tokenizer(text, return_tensors="pt")
-            with torch.inference_mode():
-                out = self._model.generate(
-                    **inputs,
-                    max_new_tokens=LYRIC_MAX_NEW_TOKENS,
-                    do_sample=True,
-                    temperature=0.85,
-                    top_p=0.9,
-                )
-            generated_tokens = out[0][inputs["input_ids"].shape[1] :]
-            truncated = len(generated_tokens) >= LYRIC_MAX_NEW_TOKENS
-            raw = self._tokenizer.decode(
-                generated_tokens,
-                skip_special_tokens=True,
-            ).strip()
-        finally:
-            torch.set_num_threads(prev_threads)
+        messages = _build_lyric_messages(prompt, theme, lang, tokenizer=self._tokenizer)
+        raw, truncated = self._complete(torch, messages, LYRIC_MAX_NEW_TOKENS, 0.85, self._timeout)
         cleaned = _clean_lyrics(raw, truncated=truncated, language=lang)
         if (
             not cleaned
@@ -405,22 +386,46 @@ class LyricGenerator:
             return _fallback_lyrics(prompt, theme, lang)
         return cleaned
 
+    def _complete(self, torch, messages, token_limit, temperature, time_limit, opening=""):
+        torch.init_num_threads()
+        text = self._tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        inputs = self._tokenizer(text + opening, return_tensors="pt")
+        with torch.inference_mode():
+            out = self._model.generate(
+                **inputs,
+                max_new_tokens=token_limit,
+                max_time=time_limit,
+                do_sample=True,
+                temperature=temperature,
+                top_p=0.9,
+            )
+        tokens = out[0][inputs["input_ids"].shape[1] :]
+        raw = (opening + self._tokenizer.decode(tokens, skip_special_tokens=True)).strip()
+        return raw, len(tokens) >= token_limit
+
+    def _submit(self, torch, fn, *args):
+        if not self._ready.is_set():
+            self._trigger_load(torch)
+            raise RuntimeError("CPU text model is warming up")
+        with self._lock:
+            if self._in_flight is not None and not self._in_flight.done():
+                raise RuntimeError("CPU text model is busy")
+            self._in_flight = self._executor.submit(fn, torch, *args)
+            return self._in_flight
+
+    def complete_dj(self, torch, messages, opening):
+        future = self._submit(torch, self._complete, messages, 65, 0.72, 9.0, opening)
+        return future.result(timeout=10)[0]
+
     def generate(
         self, torch, prompt: str, theme: str | None, language: str = "english"
     ) -> tuple[str, float]:
         lang = _normalize_language(language)
         start = time.monotonic()
-        if not self._ready.is_set():
-            self._trigger_load(torch)
-            return _fallback_lyrics(prompt, theme, lang), round(time.monotonic() - start, 3)
-
-        if self._in_flight is not None and not self._in_flight.done():
-            print("Lyric generator busy, using fallback", file=sys.stderr, flush=True)
-            return _fallback_lyrics(prompt, theme, lang), round(time.monotonic() - start, 3)
-
-        future = self._executor.submit(self._generate_sync, torch, prompt, theme, lang)
-        self._in_flight = future
         try:
+            future = self._submit(torch, self._generate_sync, prompt, theme, lang)
             cleaned = future.result(timeout=self._timeout)
         except FutureTimeout:
             print(
@@ -436,10 +441,10 @@ class LyricGenerator:
 
 
 def load_model():
+    import torch
     from accelerate import cpu_offload_with_hook
     from diffusers import AceStepPipeline
     from huggingface_hub import snapshot_download
-    import torch
 
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("TuneAmp requires an NVIDIA GPU with CUDA and BF16 support")
@@ -535,10 +540,13 @@ def main():
     with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as protocol:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
 
+        protocol_lock = threading.Lock()
+
         def send(message, pcm=b""):
-            protocol.write(json.dumps(message).encode("utf-8") + b"\n")
-            protocol.write(pcm)
-            protocol.flush()
+            with protocol_lock:
+                protocol.write(json.dumps(message).encode("utf-8") + b"\n")
+                protocol.write(pcm)
+                protocol.flush()
 
         try:
             pipe, torch, decoder_hook = load_model()
@@ -546,6 +554,26 @@ def main():
             send({"type": "error", "message": str(exc)})
             raise
         lyric_gen = LyricGenerator()
+        dj_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="radio-dj")
+        dj_future = None
+
+        def dj_reply(request_id):
+            return {"type": "dj", "id": request_id, "bytes": 0, "script": "", "lore": ""}
+
+        def render_dj(request):
+            reply = dj_reply(request["id"])
+            pcm = b""
+            try:
+                script, lore, pcm = radio_dj.render(
+                    request["context"],
+                    lambda messages, opening: lyric_gen.complete_dj(torch, messages, opening),
+                    lambda text: _sanitize_user_text(text, lyric_gen._tokenizer),
+                )
+                reply.update(script=script, lore=lore, bytes=len(pcm))
+            except Exception as exc:  # noqa: BLE001 - any speech failure skips this slot.
+                print(f"Radio DJ skipped: {exc}", file=sys.stderr, flush=True)
+            send(reply, pcm)
+
         send({
             "type": "ready",
             "model": "ACE-Step 1.5 Turbo",
@@ -555,6 +583,14 @@ def main():
         for line in sys.stdin:
             try:
                 request = json.loads(line)
+                if request.get("type") == "dj":
+                    if dj_future is None or dj_future.done():
+                        dj_future = dj_executor.submit(render_dj, request)
+                    else:
+                        send(dj_reply(request["id"]))
+                    continue
+                if request.get("radio_dj"):
+                    lyric_gen._trigger_load(torch)
                 header, pcm = generate(
                     pipe,
                     torch,

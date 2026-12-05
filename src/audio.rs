@@ -291,7 +291,7 @@ async fn mix(
     queue: &mut mpsc::Receiver<Segment>,
     input: ChildStdin,
     mut current: Segment,
-    mut next: Segment,
+    second: Segment,
 ) -> Result<()> {
     let mut writer = PacedInput {
         input,
@@ -310,43 +310,66 @@ async fn mix(
         // Encoder and decoder priming happens ahead of the cleaned vocal clip.
         writer.send(station, &[0; CHUNK_BYTES]).await?;
     }
-    writer
-        .send(station, &current.pcm[..current.pcm.len() - FADE_BYTES])
-        .await?;
-
     let mut transition = vec![0; FADE_BYTES];
+    let mut next = Some(second);
+    let mut overlap = 0;
     loop {
+        let slot = station.begin_track(&current, next.as_ref());
+        writer
+            .send(
+                station,
+                &current.pcm[overlap..current.pcm.len() - FADE_BYTES],
+            )
+            .await?;
+
+        let mut incoming = match next {
+            Some(segment) => segment,
+            None => match queue.try_recv() {
+                Ok(segment) => segment,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    station.send_levels(AudioLevels {
+                        stream_ms: writer.stream_ms(),
+                        ..AudioLevels::default()
+                    });
+                    station.set_phase(Phase::Buffering);
+                    tracing::warn!(station = station.id, "broadcast waiting for audio");
+                    let segment = queue.recv().await.context("station queue closed")?;
+                    station.set_phase(Phase::Live);
+                    segment
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => bail!("station queue closed"),
+            },
+        };
         let tail = &current.pcm[current.pcm.len() - FADE_BYTES..];
-        let overlap = if station.vocals {
+        overlap = if let Some(break_audio) = station.finish_track(slot) {
+            transition.fill(0);
+            crossfade(tail, &mut transition);
+            writer.send(station, &transition).await?;
+            writer.send(station, &break_audio.pcm).await?;
+            station.finish_dj(break_audio.lore);
+            if !station.vocals {
+                let head = &mut incoming.pcm[..CHUNK_BYTES * 3];
+                transition[..head.len()].fill(0);
+                crossfade(&transition[..head.len()], head);
+            }
+            0
+        } else if station.vocals {
             // Overlap vocal clips only across digital silence. Quiet audio
             // can contain the first syllable and must be played at full gain.
             transition.fill(0);
             crossfade(tail, &mut transition);
             writer.send(station, &transition).await?;
-            silent_prefix(&next.pcm[..FADE_BYTES])
+            silent_prefix(&incoming.pcm[..FADE_BYTES])
         } else {
-            crossfade(tail, &mut next.pcm[..FADE_BYTES]);
+            crossfade(tail, &mut incoming.pcm[..FADE_BYTES]);
             0
         };
-        station.set_current_lyrics(next.lyrics.clone());
+        station.set_current_lyrics(incoming.lyrics.clone());
         station.note_transition();
-        writer
-            .send(station, &next.pcm[overlap..next.pcm.len() - FADE_BYTES])
-            .await?;
-        current = next;
+        current = incoming;
         next = match queue.try_recv() {
-            Ok(segment) => segment,
-            Err(mpsc::error::TryRecvError::Empty) => {
-                station.send_levels(AudioLevels {
-                    stream_ms: writer.stream_ms(),
-                    ..AudioLevels::default()
-                });
-                station.set_phase(Phase::Buffering);
-                tracing::warn!(station = station.id, "broadcast waiting for audio");
-                let segment = queue.recv().await.context("station queue closed")?;
-                station.set_phase(Phase::Live);
-                segment
-            }
+            Ok(segment) => Some(segment),
+            Err(mpsc::error::TryRecvError::Empty) => None,
             Err(mpsc::error::TryRecvError::Disconnected) => bail!("station queue closed"),
         };
     }
