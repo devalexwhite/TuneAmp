@@ -230,6 +230,64 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(rendered.count("<|im_end|>"), 2)
         self.assertEqual(rendered.count("<|endoftext|>"), 0)
 
+    def test_fallback_pools_are_distinct_and_valid_for_all_languages(self):
+        for lang in ("english", "chinese", "japanese"):
+            pool = worker._FALLBACK_POOLS[lang]
+            self.assertGreaterEqual(len(pool), 4, f"{lang} should have multiple fallback lyrics")
+            rendered = [
+                worker._fallback_lyrics("synthwave", "neon rain", lang, index=i)
+                for i in range(len(pool))
+            ]
+            self.assertEqual(len(set(rendered)), len(pool), f"{lang} fallbacks must be distinct")
+            for lyrics in rendered:
+                self.assertTrue(worker._has_verse_and_chorus(lyrics), f"{lang} fallback missing sections")
+                self.assertTrue(worker._matches_language(lyrics, lang), f"{lang} fallback failed language check")
+
+    def test_lyric_generator_rotates_fallbacks_when_model_unavailable(self):
+        gen = worker.LyricGenerator(timeout_seconds=0.05)
+        # Prevent background thread from loading HuggingFace model during unit test.
+        gen._trigger_load = lambda _torch: gen._load_done.set()
+
+        for lang in ("english", "chinese", "japanese"):
+            first, _ = gen.generate(None, "synthwave", "midnight", lang)
+            second, _ = gen.generate(None, "synthwave", "midnight", lang)
+            third, _ = gen.generate(None, "synthwave", "midnight", lang)
+            self.assertNotEqual(first, second, f"{lang} consecutive fallbacks repeated")
+            self.assertNotEqual(second, third, f"{lang} consecutive fallbacks repeated")
+            self.assertNotEqual(first, third, f"{lang} fallbacks repeated too soon")
+
+    def test_lyric_generator_varies_prompt_angle_and_avoids_recent_duplicates(self):
+        seen_calls = []
+        gen = worker.LyricGenerator(timeout_seconds=2.0)
+        gen._ready.set()
+
+        def fake_generate_sync(_torch, prompt, theme, lang, song_index=0, avoid_lines=None):
+            messages = worker._build_lyric_messages(
+                prompt, theme, lang, song_index=song_index, avoid_lines=avoid_lines
+            )
+            seen_calls.append((song_index, list(avoid_lines or []), messages[-1]["content"]))
+            if song_index == 0:
+                return "[verse]\nNeon rain on silver glass\nQuiet pulse of midnight\n\n[chorus]\nHold the skyline tonight\nLet the rhythm carry on"
+            # Simulate model repeating song 0 on song 1 -> should be replaced with a distinct fallback.
+            if song_index == 1:
+                return "[verse]\nNeon rain on silver glass\nQuiet pulse of midnight\n\n[chorus]\nHold the skyline tonight\nLet the rhythm carry on"
+            return "[verse]\nRooftop wind before the dawn\nHeadlights drifting far below\n\n[chorus]\nFollow where the amber glows\nThrough the city in the rain"
+
+        gen._generate_sync = fake_generate_sync
+
+        first, _ = gen.generate(None, "synthwave", None, "english")
+        second, _ = gen.generate(None, "synthwave", None, "english")
+        third, _ = gen.generate(None, "synthwave", None, "english")
+
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(second, third)
+        self.assertNotEqual(first, third)
+        self.assertEqual(seen_calls[0][0], 0)
+        self.assertEqual(seen_calls[1][0], 1)
+        self.assertEqual(seen_calls[2][0], 2)
+        self.assertIn("Neon rain on silver glass", seen_calls[1][1])
+        self.assertNotEqual(seen_calls[0][2], seen_calls[1][2])
+
 
 if __name__ == "__main__":
     unittest.main()

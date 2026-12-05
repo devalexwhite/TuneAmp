@@ -802,4 +802,37 @@ with Path(__file__).with_suffix(".events").open("a", buffering=1) as events:
             Some("[verse]\nSegment two")
         );
     }
+
+    #[tokio::test]
+    async fn vocal_broadcast_updates_current_lyrics_across_consecutive_songs() {
+        let shutdown = CancellationToken::new();
+        let radio = Arc::new(Radio::new(shutdown.clone()));
+        radio.tune("Vocals".to_owned(), true, LyricLanguage::English, None);
+        let station = radio.station().unwrap();
+        let _listener = radio.listen(station.id).unwrap();
+
+        let mut first = vocal_clip(0, 1_000.0, 250.0);
+        first.lyrics = Some("[verse]\nSong one verse\n\n[chorus]\nSong one chorus".to_owned());
+        let mut second = vocal_clip(SAMPLE_RATE * 15 / 100, 1_500.0, 350.0);
+        second.lyrics = Some("[verse]\nSong two verse\n\n[chorus]\nSong two chorus".to_owned());
+
+        station.segments.send(first).await.unwrap();
+        station.segments.send(second).await.unwrap();
+
+        wait_until(|| {
+            station.status.lock().unwrap().current_lyrics.as_deref()
+                == Some("[verse]\nSong one verse\n\n[chorus]\nSong one chorus")
+        })
+        .await;
+
+        wait_until(|| {
+            let status = station.status.lock().unwrap();
+            status.transitions >= 1
+                && status.current_lyrics.as_deref()
+                    == Some("[verse]\nSong two verse\n\n[chorus]\nSong two chorus")
+        })
+        .await;
+
+        shutdown.cancel();
+    }
 }
