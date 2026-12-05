@@ -477,15 +477,85 @@ function createUmbrellaCanopyTexture() {
         ctx.fillRect(rx + 3, 0, 4, size);
     }
 
-    // Concentric fabric tension ring & trim along rim
+    // Concentric fabric tension ring & subtle neon-lit rim trim
     ctx.fillStyle = "rgba(10, 20, 26, 0.55)";
-    ctx.fillRect(0, size - 10, size, 10);
-    ctx.fillStyle = "rgba(255, 255, 255, 0.4)";
-    ctx.fillRect(0, size - 14, size, 3);
+    ctx.fillRect(0, size - 12, size, 8);
+    ctx.fillStyle = "rgba(215, 250, 255, 0.85)";
+    ctx.fillRect(0, size - 4, size, 4);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.45)";
+    ctx.fillRect(0, size - 16, size, 3);
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+}
+
+function createRippleTexture() {
+    const size = 128;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    const c = size * 0.5;
+    ctx.clearRect(0, 0, size, size);
+
+    // Outer primary concentric ring
+    const rings = [
+        { r: 0.44, w: 3.2, a: 0.85 },
+        { r: 0.30, w: 2.2, a: 0.55 },
+        { r: 0.16, w: 1.5, a: 0.35 },
+    ];
+    for (const ring of rings) {
+        ctx.beginPath();
+        ctx.arc(c, c, c * ring.r, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(190, 240, 255, ${ring.a})`;
+        ctx.lineWidth = ring.w;
+        ctx.stroke();
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+}
+
+function createSplashTexture() {
+    const size = 64;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, size, size);
+
+    // Upward splash crown streaks radiating from bottom center
+    const cx = size * 0.5;
+    const by = size * 0.92;
+    const rays = [-0.85, -0.52, -0.22, 0.0, 0.24, 0.54, 0.86];
+    for (let i = 0; i < rays.length; i++) {
+        const a = rays[i];
+        const len = size * (0.48 + (i % 2) * 0.24);
+        const ex = cx + Math.sin(a) * len * 0.72;
+        const ey = by - Math.cos(a) * len;
+        const grad = ctx.createLinearGradient(cx, by, ex, ey);
+        grad.addColorStop(0.0, "rgba(210, 245, 255, 0.9)");
+        grad.addColorStop(0.55, "rgba(170, 232, 255, 0.6)");
+        grad.addColorStop(1.0, "rgba(140, 220, 255, 0.0)");
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(cx, by);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+    }
+    // Bright impact core
+    const core = ctx.createRadialGradient(cx, by - 4, 1, cx, by - 4, 14);
+    core.addColorStop(0, "rgba(255, 255, 255, 0.95)");
+    core.addColorStop(0.5, "rgba(170, 235, 255, 0.45)");
+    core.addColorStop(1, "rgba(140, 220, 255, 0.0)");
+    ctx.fillStyle = core;
+    ctx.fillRect(0, 0, size, size);
+
+    const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
     return tex;
 }
@@ -891,35 +961,102 @@ function createVehicleModel(spinner) {
 }
 
 function createPedestrianModel() {
+    // Articulated human figure with Blade Runner trench-coat silhouette.
+    // All limb segments are authored with their origin at the parent joint.
+    // Standing reference: sole y=0, ankle y=0.10, knee y=0.51, hip y=0.93,
+    // pelvis/torso origin y=0.96, shoulders y=1.50, neck base y=1.58, head top y=1.92.
+
+    // 1. Torso / Pelvis / Trench Coat (origin at pelvis y=0)
     const coat = new THREE.LatheGeometry([
-        new THREE.Vector2(0.40, 0.61), new THREE.Vector2(0.43, 0.71),
-        new THREE.Vector2(0.29, 1.32), new THREE.Vector2(0.34, 1.62),
-        new THREE.Vector2(0.37, 1.75), new THREE.Vector2(0.22, 1.86),
-        new THREE.Vector2(0.16, 1.88),
-    ], 10).scale(1, 1, 0.74);
-    const coatParts = [
-        coat,
-        new THREE.CylinderGeometry(0.19, 0.23, 0.19, 8, 1, true).translate(0, 1.91, 0),
-        new THREE.CylinderGeometry(0.107, 0.143, 0.61, 7).rotateZ(-0.20).translate(-0.38, 1.34, -0.02),
-        new THREE.CylinderGeometry(0.105, 0.143, 0.45, 7).rotateZ(0.30).translate(0.38, 1.50, 0.03),
-        new THREE.CylinderGeometry(0.084, 0.103, 0.32, 7).rotateX(Math.PI * 0.42).translate(0.43, 1.42, 0.19),
-        modelBox(0.43, 0.07, 0.09, 0, 1.27, 0.204),
-    ];
-    const head = new THREE.SphereGeometry(1, 8, 6).scale(0.155, 0.20, 0.15).translate(0, 2.04, 0.015);
-    const hand = new THREE.SphereGeometry(0.084, 6, 4).translate(0.43, 1.45, 0.34);
-    const leg = new THREE.CylinderGeometry(0.102, 0.077, 0.60, 6).translate(0, -0.30, 0);
-    const boot = modelBox(0.18, 0.18, 0.34, 0, -0.59, 0.065);
-    return {
-        coat: joinModelParts(coatParts),
-        skin: joinModelParts([head, hand]),
-        legs: joinModelParts([leg, boot]),
-    };
+        new THREE.Vector2(0.32, -0.34),
+        new THREE.Vector2(0.30, -0.18),
+        new THREE.Vector2(0.24, 0.02),
+        new THREE.Vector2(0.21, 0.16),
+        new THREE.Vector2(0.25, 0.36),
+        new THREE.Vector2(0.29, 0.52),
+        new THREE.Vector2(0.24, 0.60),
+        new THREE.Vector2(0.13, 0.63),
+    ], 12).scale(1.0, 1.0, 0.68);
+    const collar = new THREE.CylinderGeometry(0.145, 0.175, 0.13, 10, 1, true).translate(0, 0.65, -0.01);
+    const lapelL = modelBox(0.08, 0.24, 0.04, -0.09, 0.48, 0.17);
+    const lapelR = modelBox(0.08, 0.24, 0.04, 0.09, 0.48, 0.17);
+    const belt = new THREE.CylinderGeometry(0.225, 0.23, 0.055, 12).scale(1.0, 1.0, 0.70).translate(0, 0.12, 0);
+    const shoulderPadL = new THREE.SphereGeometry(0.105, 8, 6).scale(1.1, 0.75, 0.85).translate(-0.24, 0.53, 0);
+    const shoulderPadR = new THREE.SphereGeometry(0.105, 8, 6).scale(1.1, 0.75, 0.85).translate(0.24, 0.53, 0);
+    const torso = joinModelParts([coat, collar, lapelL, lapelR, belt, shoulderPadL, shoulderPadR]);
+
+    // 2. Head & Neck (origin at base of neck y=0)
+    const neck = new THREE.CylinderGeometry(0.068, 0.078, 0.12, 8).translate(0, 0.05, 0);
+    const cranium = new THREE.SphereGeometry(1, 10, 8).scale(0.115, 0.145, 0.125).translate(0, 0.21, 0.012);
+    const jaw = new THREE.SphereGeometry(1, 8, 6).scale(0.088, 0.085, 0.098).translate(0, 0.135, 0.025);
+    const head = joinModelParts([neck, cranium, jaw]);
+
+    // 3. Upper Arm (origin at shoulder joint y=0, extends to elbow y=-0.30)
+    const upperArm = joinModelParts([
+        new THREE.SphereGeometry(0.078, 8, 6),
+        new THREE.CylinderGeometry(0.072, 0.060, 0.30, 8).translate(0, -0.15, 0),
+        new THREE.SphereGeometry(0.058, 7, 5).translate(0, -0.30, 0),
+    ]);
+
+    // 4. Forearm & Hand (origin at elbow joint y=0, extends to hand y=-0.31)
+    const forearm = joinModelParts([
+        new THREE.CylinderGeometry(0.058, 0.046, 0.26, 8).translate(0, -0.13, 0),
+        new THREE.CylinderGeometry(0.052, 0.052, 0.04, 8).translate(0, -0.25, 0),
+        new THREE.SphereGeometry(0.050, 7, 5).scale(0.85, 1.15, 0.75).translate(0, -0.30, 0.01),
+    ]);
+
+    // 5. Thigh (origin at hip joint y=0, extends to knee y=-0.42)
+    const thigh = joinModelParts([
+        new THREE.SphereGeometry(0.095, 8, 6),
+        new THREE.CylinderGeometry(0.092, 0.072, 0.42, 8).translate(0, -0.21, 0),
+        new THREE.SphereGeometry(0.070, 7, 5).translate(0, -0.42, 0),
+    ]);
+
+    // 6. Calf / Shin (origin at knee joint y=0, extends to ankle y=-0.41)
+    const calf = joinModelParts([
+        new THREE.CylinderGeometry(0.068, 0.052, 0.41, 8).translate(0, -0.205, 0),
+    ]);
+
+    // 7. Foot / Boot (origin at ankle joint y=0, sole at y=-0.10, toe +z)
+    const foot = joinModelParts([
+        new THREE.CylinderGeometry(0.054, 0.058, 0.09, 7).translate(0, -0.045, 0),
+        modelBox(0.105, 0.085, 0.24, 0, -0.06, 0.065),
+        new THREE.SphereGeometry(0.054, 7, 5).scale(1.0, 0.72, 1.1).translate(0, -0.065, 0.175),
+    ]);
+
+    return { torso, head, upperArm, forearm, thigh, calf, foot };
 }
 
-function reactBuildingWindows(material, bands) {
-    material.customProgramCacheKey = () => "tuneamp-building-windows-v2";
+function createUmbrellaModel() {
+    // Handle + shaft (origin at hand grip y=0, extends to canopy hub y=1.12)
+    const shaft = joinModelParts([
+        // Ergonomic grip + curved J-hook base
+        new THREE.CylinderGeometry(0.026, 0.028, 0.14, 7).translate(0, -0.02, 0),
+        new THREE.TorusGeometry(0.055, 0.022, 6, 10, Math.PI).rotateY(Math.PI * 0.5).translate(0, -0.09, -0.055),
+        // Sleek illuminated shaft + ferrule tip
+        new THREE.CylinderGeometry(0.018, 0.020, 1.24, 7).translate(0, 0.62, 0),
+        new THREE.ConeGeometry(0.022, 0.11, 6).translate(0, 1.28, 0),
+    ]);
+
+    // Curved ribbed domed canopy (origin at canopy hub y=0, radius 0.96, dome height 0.34)
+    // LatheGeometry V goes 0 (bottom rim) -> 1 (top tip), matching createUmbrellaCanopyTexture()
+    const canopy = new THREE.LatheGeometry([
+        new THREE.Vector2(0.96, -0.26),
+        new THREE.Vector2(0.90, -0.15),
+        new THREE.Vector2(0.76, -0.03),
+        new THREE.Vector2(0.54, 0.07),
+        new THREE.Vector2(0.28, 0.13),
+        new THREE.Vector2(0.02, 0.16),
+    ], 12);
+
+    return { shaft, canopy };
+}
+
+function reactBuildingWindows(material, bands, rainTime = { value: 0 }) {
+    material.customProgramCacheKey = () => "tuneamp-building-windows-v3";
     material.onBeforeCompile = (shader) => {
         shader.uniforms.windowBands = bands;
+        shader.uniforms.rainTime = rainTime;
         shader.vertexShader = shader.vertexShader
             .replace("#include <common>", "#include <common>\nvarying float windowBuilding;")
             .replace("#include <project_vertex>", `
@@ -935,6 +1072,7 @@ function reactBuildingWindows(material, bands) {
             .replace("#include <common>", `
                 #include <common>
                 uniform vec3 windowBands;
+                uniform float rainTime;
                 varying float windowBuilding;
             `)
             .replace("#include <emissivemap_fragment>", `
@@ -950,6 +1088,14 @@ function reactBuildingWindows(material, bands) {
                 vec3 tint = pulse.x * amber + pulse.y * cyan + pulse.z * neon;
                 float lit = dot(totalEmissiveRadiance, vec3(0.30, 0.50, 0.20));
                 totalEmissiveRadiance = totalEmissiveRadiance * (1.0 + energy * 1.15) + lit * tint * 1.85;
+                // Animated wet rain streaks running down building facades
+                float colId = floor(vEmissiveMapUv.x * 28.0);
+                float colSeed = fract(sin(colId * 127.1 + windowBuilding * 311.7) * 43758.5453);
+                float streakY = fract(vEmissiveMapUv.y * 2.4 + rainTime * (0.45 + colSeed * 0.55) + colSeed);
+                float streakMask = smoothstep(0.0, 0.08, streakY) * (1.0 - smoothstep(0.08, 0.38, streakY));
+                float colEdge = smoothstep(0.18, 0.5, fract(vEmissiveMapUv.x * 28.0)) * (1.0 - smoothstep(0.5, 0.82, fract(vEmissiveMapUv.x * 28.0)));
+                float wetStreak = streakMask * colEdge * step(0.42, colSeed);
+                totalEmissiveRadiance += vec3(0.10, 0.20, 0.26) * wetStreak * (0.35 + lit * 0.65);
             `);
     };
 }
@@ -2217,9 +2363,9 @@ function initCity() {
     const pyramids = new THREE.InstancedMesh(pyramidGeo, pyramidMat, CELL_COUNT);
     scene.add(pyramids);
     const windowBands = { value: new THREE.Vector3() };
-    reactBuildingWindows(bldgMatWarm, windowBands);
-    reactBuildingWindows(bldgMatCool, windowBands);
-    reactBuildingWindows(pyramidMat, windowBands);
+    reactBuildingWindows(bldgMatWarm, windowBands, weatherTime);
+    reactBuildingWindows(bldgMatCool, windowBands, weatherTime);
+    reactBuildingWindows(pyramidMat, windowBands, weatherTime);
 
     const highRises = addDynamicBatch(joinModelParts([
         modelBox(18, 81, 22, 0, 40.5, 0),
@@ -2328,39 +2474,50 @@ function initCity() {
     }
 
     const pedModel = createPedestrianModel();
+    const umbrellaModel = createUmbrellaModel();
     const cloth = createSurfaceTextures(903, true);
     const coatMat = new THREE.MeshStandardMaterial({
-        ...cloth, roughness: 0.94, metalness: 0.08, bumpScale: 0.045,
+        ...cloth, roughness: 0.86, metalness: 0.08, bumpScale: 0.045,
     });
-    const legMat = new THREE.MeshStandardMaterial({
-        ...cloth, color: 0x283237, roughness: 0.87, metalness: 0.05, bumpScale: 0.035,
+    const pantsMat = new THREE.MeshStandardMaterial({
+        ...cloth, roughness: 0.88, metalness: 0.05, bumpScale: 0.035,
     });
-    const skinMat = new THREE.MeshStandardMaterial({ roughness: 0.72 });
-    const shaftGeo = new THREE.CylinderGeometry(0.049, 0.049, 1.62, 6);
+    const bootMat = new THREE.MeshStandardMaterial({
+        color: 0x1b2024, roughness: 0.52, metalness: 0.18,
+    });
+    const skinMat = new THREE.MeshStandardMaterial({ roughness: 0.68 });
     const shaftMat = new THREE.MeshBasicMaterial({ color: 0xe6fbff });
-    const canopyGeo = new THREE.ConeGeometry(1.13, 0.58, 10, 1, true);
     const canopyMat = new THREE.MeshBasicMaterial({
         map: createUmbrellaCanopyTexture(),
         side: THREE.DoubleSide,
         transparent: true,
-        opacity: 0.94,
+        opacity: 0.92,
         depthWrite: false,
     });
     const pedCount = pedData.length;
-    const pedCoats = addDynamicBatch(pedModel.coat, coatMat, pedCount, true);
-    const pedSkin = addDynamicBatch(pedModel.skin, skinMat, pedCount, true);
-    const pedLegs = addDynamicBatch(pedModel.legs, legMat, pedCount * 2);
-    const umbrellaShafts = addDynamicBatch(shaftGeo, shaftMat, pedCount, true);
-    const umbrellaCanopies = addDynamicBatch(canopyGeo, canopyMat, pedCount, true);
-    const pedBatches = [pedCoats, pedSkin, umbrellaShafts, umbrellaCanopies];
-    const umbrellaColors = [0x83e2de, 0xd1e5e5, 0xffbc81, 0x81d3f4, 0xdc8f99];
-    const coatColors = [0x6a564b, 0x384c58, 0x583e3b, 0x514c44, 0x3e534e];
-    const skinColors = [0xc38e77, 0x8c624e, 0xd4a98d, 0x634535];
+    const pedCoats = addDynamicBatch(pedModel.torso, coatMat, pedCount, true);
+    const pedHead = addDynamicBatch(pedModel.head, skinMat, pedCount, true);
+    const pedUpperArms = addDynamicBatch(pedModel.upperArm, coatMat, pedCount * 2, true);
+    const pedForearms = addDynamicBatch(pedModel.forearm, coatMat, pedCount * 2, true);
+    const pedThighs = addDynamicBatch(pedModel.thigh, pantsMat, pedCount * 2, true);
+    const pedCalves = addDynamicBatch(pedModel.calf, pantsMat, pedCount * 2, true);
+    const pedFeet = addDynamicBatch(pedModel.foot, bootMat, pedCount * 2);
+    const umbrellaShafts = addDynamicBatch(umbrellaModel.shaft, shaftMat, pedCount, true);
+    const umbrellaCanopies = addDynamicBatch(umbrellaModel.canopy, canopyMat, pedCount, true);
+    const pedSingleBatches = [pedCoats, pedHead];
+    const pedPairBatches = [pedUpperArms, pedForearms, pedThighs, pedCalves, pedFeet];
+    const umbrellaColors = [0x83e2de, 0xd1e5e5, 0xffbc81, 0x81d3f4, 0xdc8f99, 0x9ef0d8];
+    const coatColors = [0x5e4d44, 0x354855, 0x563938, 0x4b473f, 0x384d48, 0x2f353d, 0x62503c];
+    const pantsColors = [0x262f35, 0x2e2a28, 0x222930, 0x34322e, 0x1e2529];
+    const skinColors = [0xc38e77, 0x8c624e, 0xd4a98d, 0x634535, 0xb88469];
     for (const p of pedData) {
         p.stride = p.phase;
         p.walkBlend = 0;
+        p.scale = 0.95 + actorRand() * 0.12;
+        p.hasUmbrella = actorRand() < 0.85;
         p.umbrella = new THREE.Color(umbrellaColors[Math.floor(actorRand() * umbrellaColors.length)]);
         p.coat = new THREE.Color(coatColors[Math.floor(actorRand() * coatColors.length)]);
+        p.pants = new THREE.Color(pantsColors[Math.floor(actorRand() * pantsColors.length)]);
         p.skin = new THREE.Color(skinColors[Math.floor(actorRand() * skinColors.length)]);
     }
 
@@ -2570,6 +2727,164 @@ function initCity() {
     rain.frustumCulled = false;
     scene.add(rain);
     reflectionExtras.push(rain);
+
+    // --- 9b. Surface-Reactive Rain: Ripples, Crown Splashes, Umbrella Drips & Car Road Spray ---
+    const RIPPLE_POOL = 260;
+    const rippleGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI * 0.5);
+    const rippleMat = new THREE.MeshBasicMaterial({
+        map: createRippleTexture(),
+        transparent: true,
+        opacity: 0.72,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+    });
+    const rainRipples = addDynamicBatch(rippleGeo, rippleMat, RIPPLE_POOL, true);
+    const rippleX = new Float32Array(RIPPLE_POOL);
+    const rippleY = new Float32Array(RIPPLE_POOL);
+    const rippleZ = new Float32Array(RIPPLE_POOL);
+    const rippleAge = new Float32Array(RIPPLE_POOL);
+    const rippleLife = new Float32Array(RIPPLE_POOL);
+    const rippleMaxScale = new Float32Array(RIPPLE_POOL);
+    const rippleR = new Float32Array(RIPPLE_POOL);
+    const rippleG = new Float32Array(RIPPLE_POOL);
+    const rippleB = new Float32Array(RIPPLE_POOL);
+    let rippleCursor = 0;
+
+    const SPLASH_POOL = 320;
+    const splashPlaneA = new THREE.PlaneGeometry(0.46, 0.34).translate(0, 0.17, 0);
+    const splashPlaneB = new THREE.PlaneGeometry(0.46, 0.34).rotateY(Math.PI * 0.5).translate(0, 0.17, 0);
+    const splashGeo = joinModelParts([splashPlaneA, splashPlaneB]);
+    const splashMat = new THREE.MeshBasicMaterial({
+        map: createSplashTexture(),
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+    });
+    const rainSplashes = addDynamicBatch(splashGeo, splashMat, SPLASH_POOL, true);
+    const splashX = new Float32Array(SPLASH_POOL);
+    const splashY = new Float32Array(SPLASH_POOL);
+    const splashZ = new Float32Array(SPLASH_POOL);
+    const splashAge = new Float32Array(SPLASH_POOL);
+    const splashLife = new Float32Array(SPLASH_POOL);
+    const splashScale = new Float32Array(SPLASH_POOL);
+    const splashYaw = new Float32Array(SPLASH_POOL);
+    const splashR = new Float32Array(SPLASH_POOL);
+    const splashG = new Float32Array(SPLASH_POOL);
+    const splashB = new Float32Array(SPLASH_POOL);
+    let splashCursor = 0;
+
+    const DRIP_POOL = 140;
+    const dripGeo = new THREE.CylinderGeometry(0.012, 0.022, 0.16, 5);
+    const dripMat = new THREE.MeshBasicMaterial({
+        color: 0xd8f8ff,
+        transparent: true,
+        opacity: 0.78,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+    });
+    const umbrellaDrips = addDynamicBatch(dripGeo, dripMat, DRIP_POOL, true);
+    const dripX = new Float32Array(DRIP_POOL);
+    const dripY = new Float32Array(DRIP_POOL);
+    const dripZ = new Float32Array(DRIP_POOL);
+    const dripVx = new Float32Array(DRIP_POOL);
+    const dripVy = new Float32Array(DRIP_POOL);
+    const dripVz = new Float32Array(DRIP_POOL);
+    const dripActive = new Uint8Array(DRIP_POOL);
+    const dripR = new Float32Array(DRIP_POOL);
+    const dripG = new Float32Array(DRIP_POOL);
+    const dripB = new Float32Array(DRIP_POOL);
+    let dripCursor = 0;
+
+    const WAKE_POOL = 160;
+    const wakeGeo = new THREE.PlaneGeometry(1.1, 0.75).translate(0, 0.35, 0);
+    const wakeMat = new THREE.MeshBasicMaterial({
+        map: createSoftGlowTexture("rgba(190, 232, 248, 0.52)", "rgba(110, 175, 205, 0.0)"),
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.45,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+    });
+    const carWake = addDynamicBatch(wakeGeo, wakeMat, WAKE_POOL, true);
+    const wakeX = new Float32Array(WAKE_POOL);
+    const wakeY = new Float32Array(WAKE_POOL);
+    const wakeZ = new Float32Array(WAKE_POOL);
+    const wakeVx = new Float32Array(WAKE_POOL);
+    const wakeVy = new Float32Array(WAKE_POOL);
+    const wakeVz = new Float32Array(WAKE_POOL);
+    const wakeAge = new Float32Array(WAKE_POOL);
+    const wakeLife = new Float32Array(WAKE_POOL);
+    const wakeScale = new Float32Array(WAKE_POOL);
+    let wakeCursor = 0;
+
+    // Flat spatial caches for zero-allocation raindrop deflection & surface impacts
+    const MAX_NEAR_UMBRELLAS = 48;
+    const nearUmbrellas = new Float32Array(MAX_NEAR_UMBRELLAS * 4); // x, y, z, radius
+    let nearUmbrellaCount = 0;
+    const MAX_NEAR_CARS = 24;
+    const nearCars = new Float32Array(MAX_NEAR_CARS * 5); // x, z, headingX, headingZ, speed
+    let nearCarCount = 0;
+    const rainFxColor = new THREE.Color();
+
+    function spawnRipple(x, y, z, maxScale, r = 0.62, g = 0.88, b = 0.98) {
+        const i = rippleCursor;
+        rippleCursor = (rippleCursor + 1) % RIPPLE_POOL;
+        rippleX[i] = x;
+        rippleY[i] = y;
+        rippleZ[i] = z;
+        rippleAge[i] = 0.001;
+        rippleLife[i] = 0.45 + rand() * 0.35;
+        rippleMaxScale[i] = maxScale;
+        rippleR[i] = r;
+        rippleG[i] = g;
+        rippleB[i] = b;
+    }
+
+    function spawnSplash(x, y, z, scale, r = 0.72, g = 0.92, b = 1.0) {
+        const i = splashCursor;
+        splashCursor = (splashCursor + 1) % SPLASH_POOL;
+        splashX[i] = x;
+        splashY[i] = y;
+        splashZ[i] = z;
+        splashAge[i] = 0.001;
+        splashLife[i] = 0.16 + rand() * 0.14;
+        splashScale[i] = scale;
+        splashYaw[i] = rand() * Math.PI;
+        splashR[i] = r;
+        splashG[i] = g;
+        splashB[i] = b;
+    }
+
+    function spawnDrip(x, y, z, vx, vy, vz, r = 0.75, g = 0.95, b = 1.0) {
+        const i = dripCursor;
+        dripCursor = (dripCursor + 1) % DRIP_POOL;
+        dripX[i] = x;
+        dripY[i] = y;
+        dripZ[i] = z;
+        dripVx[i] = vx;
+        dripVy[i] = vy;
+        dripVz[i] = vz;
+        dripActive[i] = 1;
+        dripR[i] = r;
+        dripG[i] = g;
+        dripB[i] = b;
+    }
+
+    function spawnWake(x, y, z, vx, vy, vz, scale) {
+        const i = wakeCursor;
+        wakeCursor = (wakeCursor + 1) % WAKE_POOL;
+        wakeX[i] = x;
+        wakeY[i] = y;
+        wakeZ[i] = z;
+        wakeVx[i] = vx;
+        wakeVy[i] = vy;
+        wakeVz[i] = vz;
+        wakeAge[i] = 0.001;
+        wakeLife[i] = 0.42 + rand() * 0.28;
+        wakeScale[i] = scale;
+    }
 
     // --- Static Grid Layout Builder (Runs only when camera enters a new grid cell) ---
     const dummy = new THREE.Object3D();
@@ -2805,11 +3120,46 @@ function initCity() {
     // The flight axis stays fixed as the city grid scrolls north.
     const cameraX = -4.05;
     let cameraZ = -26;
+    let cameraPreset = null;
     const lookTarget = new THREE.Vector3();
 
     function advanceCamera(dt, speed) {
         cameraZ -= speed * dt;
         const driftY = Math.sin(elapsed * 0.71) * 0.13;
+        if (cameraPreset === "pedestrians") {
+            // Street-level close-up on sidewalk/crosswalk pedestrians & swaying umbrellas
+            let targetX = -ROAD_W * 0.5 - 2.2;
+            let targetZ = cameraZ - 14;
+            if (nearUmbrellaCount > 0) {
+                let bestDist = Infinity;
+                for (let u = 0; u < nearUmbrellaCount; u++) {
+                    const ui = u * 4;
+                    const ux = nearUmbrellas[ui];
+                    const uz = nearUmbrellas[ui + 2];
+                    const dz = cameraZ - uz;
+                    if (dz > 4 && dz < 26 && Math.abs(ux) < ROAD_W * 0.5 + 6) {
+                        const d = Math.abs(dz - 10) + Math.abs(ux - cameraX) * 0.4;
+                        if (d < bestDist) {
+                            bestDist = d;
+                            targetX = ux;
+                            targetZ = uz;
+                        }
+                    }
+                }
+            }
+            const sideSign = targetX < 0 ? 1 : -1;
+            camera.position.set(targetX + sideSign * 3.8, 1.85, targetZ + 4.4);
+            lookTarget.set(targetX, 1.55, targetZ);
+            camera.lookAt(lookTarget);
+            return;
+        }
+        if (cameraPreset === "rain_surfaces") {
+            // Low-angle street/car/sidewalk/awning mid-shot showing surface-reactive rain
+            camera.position.set(cameraX + 1.8, 1.65, cameraZ);
+            lookTarget.set(cameraX - 2.4, 2.25, cameraZ - 18);
+            camera.lookAt(lookTarget);
+            return;
+        }
         camera.position.set(cameraX, 3.05 + driftY, cameraZ);
         lookTarget.set(cameraX, 13.40 + driftY, cameraZ - 76);
         camera.lookAt(lookTarget);
@@ -2886,50 +3236,186 @@ function initCity() {
         if (batch.instanceColor) batch.instanceColor.needsUpdate = true;
     }
 
+    // Preallocated math scratch objects for articulated pedestrian kinematics (zero per-frame allocs)
+    const _pedEuler = new THREE.Euler(0, 0, 0, "YXZ");
+    const _pedQuat = new THREE.Quaternion();
+    const _torsoQuat = new THREE.Quaternion();
+    const _limbQuat = new THREE.Quaternion();
+    const _umbQuat = new THREE.Quaternion();
+    const _pedScale = new THREE.Vector3();
+    const _torsoPos = new THREE.Vector3();
+    const _jointPos = new THREE.Vector3();
+    const _childPos = new THREE.Vector3();
+    const _footPos = new THREE.Vector3();
+    const _handPos = new THREE.Vector3();
+    const _canopyPos = new THREE.Vector3();
+    const _offset = new THREE.Vector3();
+    const _mat = new THREE.Matrix4();
+
     function updatePedestrians(dt) {
         let count = 0;
+        let umbCount = 0;
+        nearUmbrellaCount = 0;
+        const windGust = Math.sin(elapsed * 1.35) * 0.045 + Math.sin(elapsed * 2.9) * 0.02;
+
         for (let i = 0; i < pedData.length; i++) {
             const p = pedData[i];
             locateGroundActor(p);
-            p.stride += p.travel * 2.8;
-            p.walkBlend += (Math.min(1, p.speed / p.cruise) - p.walkBlend) * Math.min(1, dt * 10);
+            // Match stride frequency to ground travel speed to prevent foot sliding
+            p.stride += p.travel * 2.35;
+            p.walkBlend += (Math.min(1, p.speed / p.cruise) - p.walkBlend) * Math.min(1, dt * 8);
             if (!actorInView(actorX, actorZ)) continue;
 
+            const s = p.scale;
+            const wb = p.walkBlend;
             const stride = p.stride;
-            const bob = Math.abs(Math.sin(stride)) * 0.061 * p.walkBlend;
+            const idleBreath = Math.sin(elapsed * 1.85 + p.phase);
+            const bob = Math.abs(Math.sin(stride)) * 0.052 * wb + idleBreath * 0.008 * (1 - wb);
             const sidewalk = Math.abs(wrapAround(p.along, 0, CELL_SIZE * 0.5));
             const curbRamp = THREE.MathUtils.smoothstep(sidewalk, ROAD_W * 0.5 - 1.55, ROAD_W * 0.5 + 1.1);
-            const ground = curbRamp * SIDEWALK_HEIGHT + bob;
-            placeActor(actorX, ground, actorZ, p.yaw, 0.035, Math.cos(stride) * 0.027);
-            pedCoats.setMatrixAt(count, dummy.matrix);
-            pedSkin.setMatrixAt(count, dummy.matrix);
+            const ground = curbRamp * SIDEWALK_HEIGHT;
+
+            // 1. Pelvis / Torso / Trench Coat
+            const torsoPitch = 0.065 * wb + 0.015 * idleBreath * (1 - wb);
+            const torsoRoll = Math.cos(stride) * 0.038 * wb + Math.sin(elapsed * 0.8 + p.phase) * 0.015 * (1 - wb);
+            const torsoTwist = Math.sin(stride) * 0.085 * wb;
+            _torsoPos.set(actorX, ground + (0.95 + bob) * s, actorZ);
+            _pedEuler.set(torsoPitch, p.yaw + torsoTwist, torsoRoll, "YXZ");
+            _torsoQuat.setFromEuler(_pedEuler);
+            _pedScale.setScalar(s);
+            _mat.compose(_torsoPos, _torsoQuat, _pedScale);
+            pedCoats.setMatrixAt(count, _mat);
             pedCoats.setColorAt(count, p.coat);
-            pedSkin.setColorAt(count, p.skin);
 
-            const swing = Math.sin(stride) * 0.32 * p.walkBlend;
-            placeActor(actorX - p.headingZ * 0.14, ground + 0.67, actorZ + p.headingX * 0.14, p.yaw, swing);
-            pedLegs.setMatrixAt(count * 2, dummy.matrix);
-            placeActor(actorX + p.headingZ * 0.14, ground + 0.67, actorZ - p.headingX * 0.14, p.yaw, -swing);
-            pedLegs.setMatrixAt(count * 2 + 1, dummy.matrix);
+            // 2. Head & Neck (stabilized while walking, subtle look-around when waiting)
+            _offset.set(0, 0.62 * s, 0).applyQuaternion(_torsoQuat);
+            _jointPos.copy(_torsoPos).add(_offset);
+            const headYaw = p.yaw + Math.sin(elapsed * 0.72 + p.phase) * 0.16 * (1 - wb);
+            const headPitch = -0.02 + Math.sin(stride * 2) * 0.02 * wb;
+            _pedEuler.set(headPitch, headYaw, -torsoRoll * 0.4, "YXZ");
+            _pedQuat.setFromEuler(_pedEuler);
+            _mat.compose(_jointPos, _pedQuat, _pedScale);
+            pedHead.setMatrixAt(count, _mat);
+            pedHead.setColorAt(count, p.skin);
 
-            const handX = actorX + p.headingZ * 0.43 + p.headingX * 0.34;
-            const handZ = actorZ - p.headingX * 0.43 + p.headingZ * 0.34;
-            const umbrellaTilt = -0.09 + Math.cos(stride) * 0.022;
-            placeActor(handX, ground + 1.75, handZ, p.yaw, 0.048, umbrellaTilt);
-            umbrellaShafts.setMatrixAt(count, dummy.matrix);
-            umbrellaShafts.setColorAt(count, p.umbrella);
-            placeActor(handX + p.headingZ * 0.07, ground + 2.56, handZ - p.headingX * 0.07,
-                p.yaw + Math.sin(stride) * 0.045, 0.048, umbrellaTilt);
-            umbrellaCanopies.setMatrixAt(count, dummy.matrix);
-            umbrellaCanopies.setColorAt(count, p.umbrella);
+            // 3. Articulated Legs (Left & Right: Hip -> Thigh -> Knee -> Calf -> Ankle -> Foot)
+            for (let legIdx = 0; legIdx < 2; legIdx++) {
+                const side = legIdx === 0 ? -1 : 1;
+                const phase = stride + legIdx * Math.PI;
+                const sinP = Math.sin(phase);
+                const cosP = Math.cos(phase);
+
+                const hipFlex = sinP * 0.50 * wb + (1 - wb) * side * 0.04;
+                const kneeBend = Math.max(0, -cosP) * 0.68 * wb + 0.06;
+                const anklePitch = (-hipFlex * 0.42 - kneeBend * 0.32 + cosP * 0.16 * wb) * wb;
+
+                _offset.set(side * 0.115 * s, -0.03 * s, 0).applyQuaternion(_torsoQuat);
+                _jointPos.copy(_torsoPos).add(_offset);
+                _pedEuler.set(-hipFlex, p.yaw, 0, "YXZ");
+                _limbQuat.setFromEuler(_pedEuler);
+                _mat.compose(_jointPos, _limbQuat, _pedScale);
+                pedThighs.setMatrixAt(count * 2 + legIdx, _mat);
+                pedThighs.setColorAt(count * 2 + legIdx, p.pants);
+
+                _offset.set(0, -0.42 * s, 0).applyQuaternion(_limbQuat);
+                _childPos.copy(_jointPos).add(_offset);
+                _pedEuler.set(-hipFlex + kneeBend, p.yaw, 0, "YXZ");
+                _pedQuat.setFromEuler(_pedEuler);
+                _mat.compose(_childPos, _pedQuat, _pedScale);
+                pedCalves.setMatrixAt(count * 2 + legIdx, _mat);
+                pedCalves.setColorAt(count * 2 + legIdx, p.pants);
+
+                _offset.set(0, -0.41 * s, 0).applyQuaternion(_pedQuat);
+                _footPos.copy(_childPos).add(_offset);
+                if (_footPos.y < ground + 0.10 * s) _footPos.y = ground + 0.10 * s;
+                _pedEuler.set(anklePitch, p.yaw, 0, "YXZ");
+                _pedQuat.setFromEuler(_pedEuler);
+                _mat.compose(_footPos, _pedQuat, _pedScale);
+                pedFeet.setMatrixAt(count * 2 + legIdx, _mat);
+            }
+
+            // 4. Articulated Arms (Left & Right: Shoulder -> Upper Arm -> Elbow -> Forearm/Hand)
+            for (let armIdx = 0; armIdx < 2; armIdx++) {
+                const side = armIdx === 0 ? -1 : 1;
+                const holdingUmbrella = armIdx === 1 && p.hasUmbrella;
+                let armPitch;
+                let armRoll;
+                let elbowBend;
+
+                if (holdingUmbrella) {
+                    // Right arm raised naturally forward/upward to grip umbrella handle
+                    armPitch = 0.44 + Math.sin(stride) * 0.055 * wb + windGust * 0.45;
+                    armRoll = -0.14 + Math.cos(stride) * 0.03 * wb;
+                    elbowBend = 1.02 + Math.cos(stride) * 0.05 * wb;
+                } else {
+                    // Natural counter-swinging arm opposite to same-side leg
+                    const armPhase = stride + (armIdx === 0 ? Math.PI : 0);
+                    armPitch = Math.sin(armPhase) * 0.42 * wb;
+                    armRoll = side * (-0.09 - 0.03 * wb);
+                    elbowBend = (0.16 + Math.max(0, Math.sin(armPhase)) * 0.34) * wb + 0.08;
+                }
+
+                _offset.set(side * 0.255 * s, 0.51 * s, 0).applyQuaternion(_torsoQuat);
+                _jointPos.copy(_torsoPos).add(_offset);
+                _pedEuler.set(-armPitch, p.yaw + torsoTwist, armRoll, "YXZ");
+                _limbQuat.setFromEuler(_pedEuler);
+                _mat.compose(_jointPos, _limbQuat, _pedScale);
+                pedUpperArms.setMatrixAt(count * 2 + armIdx, _mat);
+                pedUpperArms.setColorAt(count * 2 + armIdx, p.coat);
+
+                _offset.set(0, -0.30 * s, 0).applyQuaternion(_limbQuat);
+                _childPos.copy(_jointPos).add(_offset);
+                _pedEuler.set(-armPitch - elbowBend, p.yaw + torsoTwist, armRoll * 0.5, "YXZ");
+                _pedQuat.setFromEuler(_pedEuler);
+                _mat.compose(_childPos, _pedQuat, _pedScale);
+                pedForearms.setMatrixAt(count * 2 + armIdx, _mat);
+                pedForearms.setColorAt(count * 2 + armIdx, p.coat);
+
+                // 5. Swaying Umbrella anchored directly to right hand
+                if (holdingUmbrella) {
+                    _offset.set(0, -0.31 * s, 0).applyQuaternion(_pedQuat);
+                    _handPos.copy(_childPos).add(_offset);
+
+                    const umbPitch = 0.07 + Math.sin(stride) * 0.055 * wb + windGust * 0.85;
+                    const umbRoll = -0.10 + Math.cos(stride) * 0.065 * wb + windGust * 1.15;
+                    const umbYaw = p.yaw + Math.sin(stride) * 0.06 * wb + windGust * 0.5;
+                    _pedEuler.set(umbPitch, umbYaw, umbRoll, "YXZ");
+                    _umbQuat.setFromEuler(_pedEuler);
+
+                    _mat.compose(_handPos, _umbQuat, _pedScale);
+                    umbrellaShafts.setMatrixAt(umbCount, _mat);
+                    umbrellaShafts.setColorAt(umbCount, p.umbrella);
+
+                    _offset.set(0, 1.12 * s, 0).applyQuaternion(_umbQuat);
+                    _canopyPos.copy(_handPos).add(_offset);
+                    _mat.compose(_canopyPos, _umbQuat, _pedScale);
+                    umbrellaCanopies.setMatrixAt(umbCount, _mat);
+                    umbrellaCanopies.setColorAt(umbCount, p.umbrella);
+                    umbCount++;
+
+                    // Cache nearby umbrellas for raindrop deflection & rim shedding drips
+                    const dz = cameraZ - _canopyPos.z;
+                    if (nearUmbrellaCount < MAX_NEAR_UMBRELLAS && dz > -8 && dz < 42 && Math.abs(_canopyPos.x - cameraX) < 24) {
+                        const ui = nearUmbrellaCount * 4;
+                        nearUmbrellas[ui] = _canopyPos.x;
+                        nearUmbrellas[ui + 1] = _canopyPos.y;
+                        nearUmbrellas[ui + 2] = _canopyPos.z;
+                        nearUmbrellas[ui + 3] = 0.96 * s;
+                        nearUmbrellaCount++;
+                    }
+                }
+            }
             count++;
         }
-        for (let i = 0; i < pedBatches.length; i++) finishBatch(pedBatches[i], count);
-        finishBatch(pedLegs, count * 2);
+        for (let i = 0; i < pedSingleBatches.length; i++) finishBatch(pedSingleBatches[i], count);
+        for (let i = 0; i < pedPairBatches.length; i++) finishBatch(pedPairBatches[i], count * 2);
+        finishBatch(umbrellaShafts, umbCount);
+        finishBatch(umbrellaCanopies, umbCount);
     }
 
     function updateVehicles(dt, actors, batches, airborne) {
         let count = 0;
+        if (!airborne) nearCarCount = 0;
         for (let i = 0; i < actors.length; i++) {
             const vehicle = actors[i];
             if (airborne) advanceAirLane(vehicle, dt);
@@ -2963,6 +3449,17 @@ function initCity() {
                 dummy.scale.set(4.5, 1, 4.9);
                 dummy.updateMatrix();
                 carTailPools.setMatrixAt(count, dummy.matrix);
+
+                const dz = cameraZ - z;
+                if (nearCarCount < MAX_NEAR_CARS && dz > -10 && dz < 58 && Math.abs(x - cameraX) < 26) {
+                    const ci = nearCarCount * 5;
+                    nearCars[ci] = x;
+                    nearCars[ci + 1] = z;
+                    nearCars[ci + 2] = vehicle.headingX;
+                    nearCars[ci + 3] = vehicle.headingZ;
+                    nearCars[ci + 4] = vehicle.parked ? 0 : vehicle.speed;
+                    nearCarCount++;
+                }
             }
             count++;
         }
@@ -3081,17 +3578,65 @@ function initCity() {
             blimp.coneB.rotation.x = Math.cos(elapsed * 0.38 + blimp.phase + 1.1) * 0.16;
         }
 
-        // Falling Rain Streaks wrapped around camera XZ
-        rainMat.opacity = 0.23 + treble * 0.14;
+        // Falling Rain Streaks wrapped around camera XZ + Surface Deflection & Impacts
+        rainMat.opacity = 0.25 + treble * 0.14;
         const posAttr = rainGeo.getAttribute("position");
         const arr = posAttr.array;
         const windX = -3.4 * dt;
+        const camForwardMin = -42;
+        const camForwardMax = 6;
+
         for (let i = 0; i < rainCount; i++) {
             let rx = rainRelX[i] + windX;
-            let ry = rainRelY[i] - rainSpeeds[i] * dt;
+            const prevY = rainRelY[i];
+            let ry = prevY - rainSpeeds[i] * dt;
             let rz = rainRelZ[i];
 
-            if (ry < 0) {
+            const wx = cameraX + rx;
+            const wz = cameraZ + rz;
+            let hitSurface = false;
+
+            // Check deflection/culling against nearby umbrella canopies & car roofs
+            if (rz > camForwardMin && rz < camForwardMax && ry < 3.6 && prevY > 1.2) {
+                for (let u = 0; u < nearUmbrellaCount; u++) {
+                    const ui = u * 4;
+                    const uy = nearUmbrellas[ui + 1];
+                    if (ry <= uy + 0.14 && prevY >= uy - 0.30) {
+                        const dx = wx - nearUmbrellas[ui];
+                        const dz = wz - nearUmbrellas[ui + 2];
+                        const ur = nearUmbrellas[ui + 3];
+                        if (dx * dx + dz * dz < ur * ur) {
+                            spawnSplash(wx, uy + 0.08, wz, 0.55 + rand() * 0.35, 0.78, 0.96, 1.0);
+                            hitSurface = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hitSurface && ry <= 1.58 && prevY >= 1.25) {
+                    for (let c = 0; c < nearCarCount; c++) {
+                        const ci = c * 5;
+                        const dx = wx - nearCars[ci];
+                        const dz = wz - nearCars[ci + 1];
+                        if (dx * dx + dz * dz < 4.2) {
+                            spawnSplash(wx, 1.52, wz, 0.65 + rand() * 0.4, 0.75, 0.94, 1.0);
+                            spawnRipple(wx, 1.50, wz, 0.48 + rand() * 0.25, 0.68, 0.90, 1.0);
+                            hitSurface = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            const onSidewalk = Math.abs(wx) > ROAD_W * 0.5 - 0.5 && Math.abs(wx) < ROAD_W * 0.5 + 5.0;
+            const groundY = onSidewalk ? SIDEWALK_HEIGHT : 0;
+
+            if (hitSurface || ry < groundY) {
+                if (!hitSurface && rz > -46 && rz < 4 && Math.abs(rx) < 24) {
+                    spawnRipple(wx, groundY + 0.035, wz, 0.65 + rand() * 0.55);
+                    if (rand() < 0.75) {
+                        spawnSplash(wx, groundY + 0.03, wz, 0.7 + rand() * 0.5);
+                    }
+                }
                 ry = rainHeight;
                 rx = (rand() - 0.5) * rainHalf * 2;
                 rz = (rand() - 0.5) * rainHalf * 2;
@@ -3103,18 +3648,178 @@ function initCity() {
             rainRelY[i] = ry;
             rainRelZ[i] = rz;
 
-            const wx = cameraX + rx;
-            const wz = cameraZ + rz;
+            const nwx = cameraX + rx;
+            const nwz = cameraZ + rz;
             const len = rainLengths[i];
             const idx = i * 6;
-            arr[idx] = wx;
+            arr[idx] = nwx;
             arr[idx + 1] = ry;
-            arr[idx + 2] = wz;
-            arr[idx + 3] = wx - 0.3;
+            arr[idx + 2] = nwz;
+            arr[idx + 3] = nwx - 0.3;
             arr[idx + 4] = ry - len;
-            arr[idx + 5] = wz;
+            arr[idx + 5] = nwz;
         }
         posAttr.needsUpdate = true;
+
+        // Ambient surface-reactive rain spawning: umbrella rim drips, car roof impacts & wake, building awnings
+        for (let u = 0; u < nearUmbrellaCount; u++) {
+            const ui = u * 4;
+            const ux = nearUmbrellas[ui];
+            const uy = nearUmbrellas[ui + 1];
+            const uz = nearUmbrellas[ui + 2];
+            const ur = nearUmbrellas[ui + 3];
+            if (rand() < dt * 9.5) {
+                const ang = rand() * Math.PI * 2;
+                const rad = rand() * ur * 0.85;
+                spawnSplash(ux + Math.cos(ang) * rad, uy + 0.08 - rad * 0.2, uz + Math.sin(ang) * rad, 0.5 + rand() * 0.35, 0.82, 0.96, 1.0);
+            }
+            if (rand() < dt * 7.5) {
+                const ang = rand() * Math.PI * 2;
+                spawnDrip(
+                    ux + Math.cos(ang) * ur * 0.96,
+                    uy - 0.24,
+                    uz + Math.sin(ang) * ur * 0.96,
+                    Math.cos(ang) * 0.25 - 0.35,
+                    -0.4 - rand() * 0.8,
+                    Math.sin(ang) * 0.25,
+                );
+            }
+        }
+
+        for (let c = 0; c < nearCarCount; c++) {
+            const ci = c * 5;
+            const cx = nearCars[ci];
+            const cz = nearCars[ci + 1];
+            const hx = nearCars[ci + 2];
+            const hz = nearCars[ci + 3];
+            const spd = nearCars[ci + 4];
+            if (rand() < dt * 11.0) {
+                const lx = (rand() - 0.5) * 1.9;
+                const lz = (rand() - 0.5) * 3.4;
+                const sx = cx + hx * lz + hz * lx;
+                const sz = cz + hz * lz - hx * lx;
+                spawnSplash(sx, 1.50, sz, 0.65 + rand() * 0.4, 0.78, 0.95, 1.0);
+                spawnRipple(sx, 1.48, sz, 0.42 + rand() * 0.22, 0.72, 0.92, 1.0);
+            }
+            if (spd > 1.8 && rand() < dt * Math.min(28, spd * 2.4)) {
+                const side = rand() < 0.5 ? -0.95 : 0.95;
+                const wx = cx - hx * 2.4 + hz * side;
+                const wz = cz - hz * 2.4 - hx * side;
+                spawnWake(
+                    wx,
+                    0.18,
+                    wz,
+                    -hx * spd * 0.22 + (rand() - 0.5) * 0.8,
+                    0.8 + rand() * 1.1,
+                    -hz * spd * 0.22 + (rand() - 0.5) * 0.8,
+                    0.9 + Math.min(1.1, spd * 0.08),
+                );
+            }
+        }
+
+        // Building awnings & street-canyon ledges (both sides of the avenue)
+        const awningSpawns = Math.max(1, Math.round(dt * 42));
+        for (let a = 0; a < awningSpawns; a++) {
+            const side = rand() < 0.5 ? -1 : 1;
+            const ax = side * (ROAD_W * 0.5 + 1.8 + rand() * 3.4);
+            const ay = 4.65 + rand() * 0.65;
+            const az = cameraZ - 2 - rand() * 42;
+            const warm = rand() < 0.45;
+            spawnSplash(ax, ay, az, 0.75 + rand() * 0.55, warm ? 1.0 : 0.68, warm ? 0.88 : 0.95, warm ? 0.72 : 1.0);
+        }
+
+        // Update pooled concentric water ripples
+        let activeRipples = 0;
+        for (let i = 0; i < RIPPLE_POOL; i++) {
+            if (rippleAge[i] <= 0) continue;
+            rippleAge[i] += dt;
+            const t = rippleAge[i] / rippleLife[i];
+            if (t >= 1) {
+                rippleAge[i] = 0;
+                continue;
+            }
+            const sc = (0.16 + t * 0.84) * rippleMaxScale[i];
+            const fade = (1 - t) * (1 - t);
+            dummy.position.set(rippleX[i], rippleY[i], rippleZ[i]);
+            dummy.rotation.set(0, 0, 0);
+            dummy.scale.set(sc, 1, sc);
+            dummy.updateMatrix();
+            rainRipples.setMatrixAt(activeRipples, dummy.matrix);
+            rainRipples.setColorAt(activeRipples, rainFxColor.setRGB(rippleR[i] * fade, rippleG[i] * fade, rippleB[i] * fade));
+            activeRipples++;
+        }
+        finishBatch(rainRipples, activeRipples);
+
+        // Update pooled raindrop impact crown splashes
+        let activeSplashes = 0;
+        for (let i = 0; i < SPLASH_POOL; i++) {
+            if (splashAge[i] <= 0) continue;
+            splashAge[i] += dt;
+            const t = splashAge[i] / splashLife[i];
+            if (t >= 1) {
+                splashAge[i] = 0;
+                continue;
+            }
+            const sc = splashScale[i] * (0.45 + Math.sin(t * Math.PI) * 0.75);
+            const fade = 1 - t;
+            dummy.position.set(splashX[i], splashY[i], splashZ[i]);
+            dummy.rotation.set(0, splashYaw[i], 0);
+            dummy.scale.set(sc, sc * (0.7 + t * 0.6), sc);
+            dummy.updateMatrix();
+            rainSplashes.setMatrixAt(activeSplashes, dummy.matrix);
+            rainSplashes.setColorAt(activeSplashes, rainFxColor.setRGB(splashR[i] * fade, splashG[i] * fade, splashB[i] * fade));
+            activeSplashes++;
+        }
+        finishBatch(rainSplashes, activeSplashes);
+
+        // Update pooled umbrella rim shedding droplets
+        let activeDrips = 0;
+        for (let i = 0; i < DRIP_POOL; i++) {
+            if (!dripActive[i]) continue;
+            dripVy[i] -= 14.5 * dt;
+            dripX[i] += dripVx[i] * dt;
+            dripY[i] += dripVy[i] * dt;
+            dripZ[i] += dripVz[i] * dt;
+            if (dripY[i] <= SIDEWALK_HEIGHT) {
+                dripActive[i] = 0;
+                spawnRipple(dripX[i], SIDEWALK_HEIGHT + 0.035, dripZ[i], 0.45 + rand() * 0.25);
+                continue;
+            }
+            dummy.position.set(dripX[i], dripY[i], dripZ[i]);
+            dummy.rotation.set(0, 0, 0.08);
+            dummy.scale.set(1, 1 + Math.min(1.2, -dripVy[i] * 0.14), 1);
+            dummy.updateMatrix();
+            umbrellaDrips.setMatrixAt(activeDrips, dummy.matrix);
+            umbrellaDrips.setColorAt(activeDrips, rainFxColor.setRGB(dripR[i], dripG[i], dripB[i]));
+            activeDrips++;
+        }
+        finishBatch(umbrellaDrips, activeDrips);
+
+        // Update pooled car wet road spray / wake
+        let activeWake = 0;
+        for (let i = 0; i < WAKE_POOL; i++) {
+            if (wakeAge[i] <= 0) continue;
+            wakeAge[i] += dt;
+            const t = wakeAge[i] / wakeLife[i];
+            if (t >= 1) {
+                wakeAge[i] = 0;
+                continue;
+            }
+            wakeX[i] += wakeVx[i] * dt;
+            wakeY[i] += wakeVy[i] * dt;
+            wakeZ[i] += wakeVz[i] * dt;
+            wakeVy[i] *= Math.max(0, 1 - dt * 2.4);
+            const sc = wakeScale[i] * (0.55 + t * 1.15);
+            const fade = Math.sin(t * Math.PI) * 0.72;
+            dummy.position.set(wakeX[i], wakeY[i], wakeZ[i]);
+            dummy.rotation.set(0, 0, 0);
+            dummy.scale.set(sc, sc * 0.85, sc);
+            dummy.updateMatrix();
+            carWake.setMatrixAt(activeWake, dummy.matrix);
+            carWake.setColorAt(activeWake, rainFxColor.setRGB(0.62 * fade, 0.86 * fade, 0.96 * fade));
+            activeWake++;
+        }
+        finishBatch(carWake, activeWake);
 
         passes.render(bass * 0.45 + mid * 0.43 + treble * 0.12);
         if (!document.documentElement.dataset.city3d) document.documentElement.dataset.city3d = "true";
@@ -3187,6 +3892,9 @@ function initCity() {
                 };
             }
         },
+        setCameraPreset(preset) {
+            cameraPreset = preset || null;
+        },
         getDebugState() {
             return {
                 active: !disposed && !REDUCED_MOTION.matches,
@@ -3195,10 +3903,15 @@ function initCity() {
                 windowBands: windowBands.value.toArray(),
                 blimpCount: blimps.length,
                 rainCount,
+                activeRipples: rainRipples.count,
+                activeSplashes: rainSplashes.count,
+                activeDrips: umbrellaDrips.count,
+                activeCarWake: carWake.count,
                 pedestrianCount: pedData.length,
                 groundCarCount: groundCarData.length,
                 spinnerCount: spinnerData.length,
                 visiblePedestrians: pedCoats.count,
+                visibleUmbrellas: umbrellaCanopies.count,
                 visibleGroundCars: carBatches[0].count,
                 visibleSpinners: spinnerBatches[0].count,
                 cameraX,
