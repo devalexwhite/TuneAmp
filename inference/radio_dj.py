@@ -180,7 +180,7 @@ def synthesize(script, voice):
             "--model",
             str(voice),
             "--length-scale",
-            "1.12",
+            "1.18",
             "--sentence-silence",
             "0.16",
             "--output-file",
@@ -229,14 +229,14 @@ def render(context, complete, sanitize):
         raise FileNotFoundError(
             f"install a Piper voice at {voice} or set TUNEAMP_DJ_VOICE"
         )
-    (script, lore), fallback = write_script(context, complete, sanitize)
+    (script, lore), _ = write_script(context, complete, sanitize)
     pcm = synthesize(script, voice)
     bytes_per_second = DJ_RATE * 8
     if (
         not DJ_MIN_SECONDS * bytes_per_second
         <= len(pcm)
         <= DJ_MAX_SECONDS * bytes_per_second
-        and not fallback
+        and script != FALLBACKS[0][0]
     ):
         script, lore = FALLBACKS[0]
         pcm = synthesize(script, voice)
