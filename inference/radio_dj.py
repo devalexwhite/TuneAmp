@@ -158,8 +158,8 @@ def write_script(context, complete, sanitize):
             return generated, False
     except Exception as exc:  # noqa: BLE001 - any model failure uses a local fallback.
         print(f"Radio DJ script fallback: {exc}", file=sys.stderr, flush=True)
-    fallback = next((pair for pair in FALLBACKS if pair[1] not in memory), FALLBACKS[0])
-    return fallback, True
+    unplayed = next((pair for pair in FALLBACKS if pair[1] not in memory), None)
+    return unplayed or random.choice(FALLBACKS), True
 
 
 def voice_path():
