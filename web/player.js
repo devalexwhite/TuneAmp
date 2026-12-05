@@ -7,6 +7,9 @@ const vocalsToggle = byId("vocals-toggle");
 const vocalsControl = vocalsToggle.closest(".vocals-control");
 const vocalsHint = byId("vocals-hint");
 const djToggle = byId("dj-toggle");
+const djFrequencyControl = byId("dj-frequency-control");
+const djFrequency = byId("dj-frequency");
+const djFrequencyCadence = byId("dj-frequency-cadence");
 const themeField = byId("theme-field");
 const lyricTheme = byId("lyric-theme");
 const langInputs = [...document.querySelectorAll('#lyric-language input[type="radio"]')];
@@ -23,8 +26,11 @@ let status;
 let revision = 0;
 let tuning = false;
 let vocalsEnabled = false;
-let djEnabled = false;
-let updatingDj = false;
+const DEFAULT_DJ_FREQUENCY = 3;
+const DJ_SONG_RANGES = ["30–40", "20–30", "10–20", "6–10", "3–5"];
+const djDraft = { enabled: false, frequency: DEFAULT_DJ_FREQUENCY };
+let djUpdate = null;
+let djFrequencyPreview = null;
 let lyricLanguage = "english";
 let reachable = true;
 
@@ -75,15 +81,36 @@ let spectrumBars = 0;
 const barStarts = [];
 const barEnds = [];
 
+function djSettings() {
+    const station = status?.station;
+    return {
+        enabled: djUpdate?.enabled ?? station?.radio_dj ?? djDraft.enabled,
+        frequency: djUpdate?.frequency ?? (station ? station.dj_frequency ?? DEFAULT_DJ_FREQUENCY : djDraft.frequency),
+    };
+}
+
+function renderDjFrequency(frequency) {
+    const range = DJ_SONG_RANGES[frequency - 1];
+    const cadence = `Every ${range} songs`;
+    if (Number(djFrequency.value) !== frequency) djFrequency.value = frequency;
+    djFrequency.setAttribute("aria-valuetext", cadence);
+    djFrequencyCadence.textContent = cadence;
+}
+
 function render() {
     const station = status?.station;
     const worker = status?.worker;
     const phase = station?.phase ?? "idle";
     const isPlaying = wantsAudio && !!station;
     const transcript = station?.dj_transcript ?? "";
-    const editing = tuning || updatingDj;
+    const editing = tuning || djUpdate !== null;
+    const dj = djSettings();
     djToggle.disabled = editing;
-    djToggle.setAttribute("aria-checked", String(updatingDj ? djEnabled : station?.radio_dj ?? djEnabled));
+    djToggle.setAttribute("aria-checked", String(dj.enabled));
+    djFrequencyControl.hidden = !dj.enabled;
+    djFrequency.disabled = tuning || djUpdate?.enabled !== undefined;
+    if (djFrequencyControl.hidden || djFrequency.disabled) djFrequencyPreview = null;
+    renderDjFrequency(djFrequencyPreview ?? dj.frequency);
     byId("dj-caption").hidden = !transcript;
     if (byId("dj-transcript").textContent !== transcript) {
         byId("dj-transcript").textContent = transcript;
@@ -323,13 +350,14 @@ async function poll() {
         const response = await fetch("/api/status", { signal: AbortSignal.timeout(4000) });
         if (!response.ok) throw new Error("Status unavailable");
         const updated = await response.json();
-        if (checkedRevision === revision && !tuning && !updatingDj) {
+        if (checkedRevision === revision && !tuning && !djUpdate) {
             reachable = true;
+            if (updated.station?.id !== status?.station?.id) djFrequencyPreview = null;
             status = updated;
             synchronize();
         }
     } catch {
-        if (checkedRevision === revision && !tuning && !updatingDj) {
+        if (checkedRevision === revision && !tuning && !djUpdate) {
             reachable = false;
             render();
         }
@@ -340,7 +368,7 @@ async function poll() {
 
 async function tune() {
     const prompt = genre.value.trim();
-    if (!prompt || tuning || updatingDj) return;
+    if (!prompt || tuning || djUpdate) return;
     setupAudio();
     wantsAudio = true;
     tuning = true;
@@ -352,6 +380,7 @@ async function tune() {
 
     try {
         const theme = vocalsEnabled ? lyricTheme.value.trim() : "";
+        const dj = djSettings();
         const response = await fetch("/api/station", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -360,7 +389,8 @@ async function tune() {
                 vocals: vocalsEnabled,
                 lyric_theme: theme || null,
                 lyric_language: lyricLanguage,
-                radio_dj: status?.station?.radio_dj ?? djEnabled,
+                radio_dj: dj.enabled,
+                dj_frequency: dj.frequency,
             }),
             signal: AbortSignal.timeout(5000),
         });
@@ -381,35 +411,42 @@ async function tune() {
     }
 }
 
-async function toggleDj() {
-    if (tuning || updatingDj) return;
+async function changeDj(setting) {
     const station = status?.station;
-    djEnabled = !(station?.radio_dj ?? djEnabled);
     if (!station) {
+        Object.assign(djDraft, setting);
         render();
         return;
     }
-    updatingDj = true;
+    if (djUpdate) {
+        djUpdate = { ...djUpdate, ...setting };
+        render();
+        return;
+    }
+    djUpdate = setting;
     revision++;
     const error = byId("tune-error");
     error.hidden = true;
     render();
     try {
-        const response = await fetch(`/api/station/${station.id}/dj`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: djEnabled }),
-            signal: AbortSignal.timeout(4000),
-        });
-        if (!response.ok) throw new Error("Radio DJ update failed");
-        status = await response.json();
+        let submitted;
+        do {
+            submitted = djUpdate;
+            const response = await fetch(`/api/station/${station.id}/dj`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(submitted),
+                signal: AbortSignal.timeout(4000),
+            });
+            if (!response.ok) throw new Error("Radio DJ update failed");
+            status = await response.json();
+        } while (submitted !== djUpdate);
     } catch {
-        djEnabled = station.radio_dj;
         error.textContent = "Unable to change Radio DJ. Try again.";
         error.hidden = false;
     } finally {
         revision++;
-        updatingDj = false;
+        djUpdate = null;
         synchronize();
     }
 }
@@ -557,7 +594,23 @@ vocalsToggle.addEventListener("click", () => {
     themeField.hidden = !vocalsEnabled;
     if (vocalsEnabled) lyricTheme.focus();
 });
-djToggle.addEventListener("click", toggleDj);
+djToggle.addEventListener("click", () => {
+    if (!tuning && !djUpdate) changeDj({ enabled: !djSettings().enabled });
+});
+djFrequency.addEventListener("input", () => {
+    djFrequencyPreview = Number(djFrequency.value);
+    renderDjFrequency(djFrequencyPreview);
+});
+djFrequency.addEventListener("change", () => {
+    const frequency = Number(djFrequency.value);
+    djFrequencyPreview = null;
+    if (frequency !== djSettings().frequency) changeDj({ frequency });
+    else render();
+});
+djFrequency.addEventListener("pointercancel", () => {
+    djFrequencyPreview = null;
+    render();
+});
 for (const input of langInputs) {
     input.addEventListener("change", () => {
         if (input.checked) lyricLanguage = input.value;

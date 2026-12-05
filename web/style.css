@@ -254,6 +254,22 @@ html[data-city3d="true"] .panel {
 }
 .tuner-switch:disabled { opacity: .65; cursor: wait; }
 .dj-control { margin-top: 7px; }
+.dj-frequency {
+    margin: 7px 0 0 14px;
+    padding: 3px 0 2px 13px;
+    border-left: 1px solid #374646;
+    color: var(--muted);
+    font: 11px var(--mono);
+}
+.dj-frequency-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px 12px;
+    flex-wrap: wrap;
+}
+#dj-frequency-control label { margin: 0; }
+#dj-frequency-cadence { color: var(--teal); }
 .toggle-track {
     position: relative;
     width: 38px;
@@ -456,7 +472,15 @@ html[data-city3d="true"] .panel {
 .format span { color: var(--teal); }
 .volume { margin-left: auto; width: clamp(86px, 23%, 122px); flex: 0 0 auto; }
 .volume label { margin-bottom: 3px; font-size: 10px; }
-.volume input { width: 100%; margin: 0; min-height: 21px; accent-color: var(--teal); cursor: pointer; }
+.volume input, .dj-frequency input {
+    width: 100%;
+    margin: 0;
+    min-height: 21px;
+    accent-color: var(--teal);
+    cursor: pointer;
+}
+.dj-frequency input { display: block; }
+.dj-frequency input:disabled { cursor: wait; }
 .lyrics-box {
     margin-top: 16px;
     padding: 12px 14px;

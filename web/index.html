@@ -75,11 +75,19 @@
                         <input id="lyric-theme" name="lyric_theme" type="text" maxlength="160" autocomplete="off" placeholder="Theme (optional, e.g. neon rain, late-night drive, lost androids)...">
                     </div>
                     <div class="dj-control">
-                        <button class="tuner-switch" id="dj-toggle" type="button" role="switch" aria-checked="false" aria-describedby="dj-hint">
+                        <button class="tuner-switch" id="dj-toggle" type="button" role="switch" aria-checked="false" aria-describedby="dj-hint" aria-controls="dj-frequency-control">
                             <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
                             <span class="toggle-label">Radio DJ</span>
                         </button>
                         <span class="toggle-hint" id="dj-hint">Spoken breaks</span>
+                    </div>
+                    <div class="dj-frequency" id="dj-frequency-control" hidden>
+                        <div class="dj-frequency-row">
+                            <label for="dj-frequency">Break frequency</label>
+                            <span id="dj-frequency-cadence" aria-hidden="true">Every 10–20 songs</span>
+                        </div>
+                        <input type="range" id="dj-frequency" min="1" max="5" value="3" aria-valuetext="Every 10–20 songs">
+                        <div class="dj-frequency-row" aria-hidden="true"><span>Less often</span><span>More often</span></div>
                     </div>
                 </form>
                 <div class="presets">
