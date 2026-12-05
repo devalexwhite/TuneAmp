@@ -352,7 +352,7 @@ class LyricGenerator:
             self._model = model
             self._ready.set()
             print("CPU lyric model ready", file=sys.stderr, flush=True)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the worker can still play music without the text model.
             print(f"CPU lyric model load failed: {exc}", file=sys.stderr, flush=True)
         finally:
             with self._lock:
@@ -434,7 +434,7 @@ class LyricGenerator:
                 flush=True,
             )
             cleaned = _fallback_lyrics(prompt, theme, lang)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - lyrics have a fallback for any text inference failure.
             print(f"Lyric generation fallback: {exc}", file=sys.stderr, flush=True)
             cleaned = _fallback_lyrics(prompt, theme, lang)
         return cleaned, round(time.monotonic() - start, 3)

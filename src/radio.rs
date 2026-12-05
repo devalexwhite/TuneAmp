@@ -177,7 +177,11 @@ impl Station {
     }
 
     pub fn set_phase(&self, phase: Phase) {
-        self.status.lock().unwrap().phase = phase;
+        let mut status = self.status.lock().unwrap();
+        status.phase = phase;
+        if matches!(phase, Phase::Failed) {
+            status.dj_transcript = None;
+        }
     }
 
     pub fn send_audio(&self, bytes: Bytes) {
